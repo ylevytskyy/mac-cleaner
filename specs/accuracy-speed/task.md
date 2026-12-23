@@ -21,7 +21,7 @@ Make the numbers and results of mac-cleaner.sh true, make it faster, and give ea
 | # | User requirement | Scenario and expected result | Criteria |
 |---|---|---|---|
 | R1 | "точність" (accuracy) | Given the fixtures in smoke.py, when --scan, --dry-run and --yes run, then sizes, totals, errors and the summary match what is really deleted | D1, D6, D7 |
-| R2 | "акуратність" (care) | Given data in use, user data, malformed flags or a declined prompt, when the script runs, then nothing beyond the request is touched, and deletions equal the previous script's except for the two files kept on purpose | D1, D2 |
+| R2 | "акуратність" (care) | Given data in use, user data, malformed flags or a declined prompt, when the script runs, then nothing beyond the request is touched, and deletions equal the previous script's except for rows I7, I8 and I9 | D1, D2 |
 | R3 | "ефективність" (efficiency) | Given the same Mac, when --scan runs in turns with the previous script, then the median time is at most half | D3 |
 | R4 | "акуратність" (tidiness) | Given one registry and shared helpers, when every existing test runs, then all still pass | D1, D4, D5 |
 
@@ -29,12 +29,15 @@ Make the numbers and results of mac-cleaner.sh true, make it faster, and give ea
 
 | # | Behavior (kind) | Old location | New location | Status | Evidence |
 |---|---|---|---|---|---|
-| I1 | Which files each HOME category deletes and which it keeps (side effect) | `mac-cleaner.sh` category_* | `mac-cleaner.sh` category_* | open | O1 |
+| I1 | Which files each HOME category deletes and which it keeps (side effect) | `mac-cleaner.sh` category_* | `mac-cleaner.sh` category_* | preserved | D2; exceptions are rows I7, I8 and I9 |
 | I2 | A failing command never stops the run; failures log ERROR, never CLEAN (error) | `mac-cleaner.sh:312-406` | `mac-cleaner.sh` run_cmd, run_cat, finish_cleanup | preserved | D1, D4 |
 | I3 | Typed DELETE for archives, iOS backups and app archives is not skipped by --yes (input) | `mac-cleaner.sh:830,3134,3467` | same functions | preserved | D1, D4 |
 | I4 | app_builds rules in specs/app-builds/spec.md (side effect) | `mac-cleaner.sh:2942-3258` | same functions | preserved | D4 |
 | I5 | Editor cache rules, including the Devin exceptions (side effect) | `mac-cleaner.sh:2158-2227` | `mac-cleaner.sh` _browser_clean_electron | preserved | D4, D2 |
 | I6 | --scan and --dry-run delete nothing (side effect) | `mac-cleaner.sh` run_cmd | same | preserved | D1, D2 |
+| I7 | Deletes GPT4All chats, old temp entries in use or locked, files in `~/Library/Logs/DiagnosticReports` other than `.ips`, `.diag`, `Retired`; `python_extras` takes the pip cache and `temp` the Metro caches in /tmp (side effect) | `mac-cleaner.sh` category_llm_caches, category_temp, category_user_logs, category_python_extras | kept, or left to the category that owns it | removed | user: "так" (2026-12-23) |
+| I8 | `user_logs` deletes `CoreSimulator`, `Google`, `JetBrains` and all of `DiagnosticReports` in `~/Library/Logs`; `llm` deletes the whole GPT4All folder; caches of apps running from `~/Applications` are deleted; `temp` cleans any TMPDIR and entries with a read-only folder; npm cleans a custom cache folder when `~/.npm` is not empty (side effect) | `mac-cleaner.sh` category_user_logs, category_llm_caches, category_browser_caches, category_app_caches, category_android_studio_logs, category_temp, category_npm_cache | kept, or left to the category that owns it; list in `spec.md` | open | O2 |
+| I9 | The OrbStack step prunes the build cache of the current Docker context; a `USER` with `/` points the Bazel step at another path (side effect) | `mac-cleaner.sh` category_container_vms, category_bazel | OrbStack asked by name; own Bazel folder | open | O2 |
 
 ## Done criteria
 
@@ -76,14 +79,14 @@ Make the numbers and results of mac-cleaner.sh true, make it faster, and give ea
 | E4 | `python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py && python3 -I specs/app-builds/smoke.py` | EXEC | VERIFIED | `evidence/d4-existing.log` | all pass |
 | E5 | `zsh -n mac-cleaner.sh` | EXEC | VERIFIED | `evidence/d5-syntax.log` | exit 0 |
 | E6 | `./mac-cleaner.sh --dry-run --yes </dev/null` | EXEC | VERIFIED | `evidence/d6-dry-run.log` | exit 0, no ERROR, nothing cleaned |
-| E7 | `./mac-cleaner.sh --scan` | EXEC | VERIFIED | `evidence/d7-scan.log` | exit 0; total 69.49 GB, upper bounds 55.00 GB apart, running apps marked |
-| E8 | `python3 -I specs/accuracy-speed/bench.py ee0c464` | EXEC | VERIFIED | `evidence/d3-bench.log` | median: previous 102.2 s, current 38.3 s, 2.7x |
+| E7 | `./mac-cleaner.sh --scan` | EXEC | VERIFIED | `evidence/d7-scan.log` | exit 0; total 69.77 GB, upper bounds 57.68 GB apart, running apps marked |
+| E8 | `python3 -I specs/accuracy-speed/bench.py ee0c464` | EXEC | VERIFIED | `evidence/d3-bench.log` | median: previous 113.5 s, current 52.0 s, 2.2x |
 
 - Security: secrets PASS; dependencies SKIP (no manifest changed); network SKIP (no network layer in this repo, the change adds no network calls); permissions PASS; environments and secrets PASS (no env files or keys used); access and data isolation PASS (one local user; smoke.py and compare.py run under sandbox-exec, the three existing suites use a temporary HOME; outside it audit-fixes only touches the Bazel folder of a user that does not exist)
 - Incident during the build: the first run of smoke.py on the previous script had no OS isolation. Its `--yes --only=` scenario ran every category and removed the user font registry (`atsutil`, seen in the system log) and the `.ips`/`.diag` files in /Library/Logs/DiagnosticReports on this Mac. The other categories that reach outside HOME had nothing to delete: no local snapshots, no macOS installers (both in that run's output), no `/tmp/metro-*` in the scan before it, no QuickLook cache folder, and the simulator device folder is unchanged since 09:32 that day. Since then every scenario of smoke.py and compare.py runs under sandbox-exec, checked before the first one starts.
 
 ## Criteria changes
-- R2 (text unchanged, locked): "except for the two files kept on purpose" is true for the compare.py home (E3) only. The new rules keep more than two files on a real Mac; the full list is "Kept now, deleted before" in `spec.md`. Nothing is deleted that the previous script kept (E3). Needs the user's acceptance: O1.
+- R2: the exception "two files kept on purpose" was true for the compare.py home (E3) only; it now points at rows I7, I8 and I9. user: "так" (2026-12-23), the reply to "Скрипт тепер залишає дещо з того, що раніше видаляв" with the I7 items listed and "Залишаємо так?". The reply does not cover I8 and I9, which that list left out: O2.
 
 ## Refute pass
 Refute pass: by independent code-reviewer agent, report `evidence/refute.json`
@@ -92,4 +95,5 @@ Refute pass: by independent code-reviewer agent, report `evidence/refute.json`
 Not from a ticket.
 
 ## Open items and blockers
-- [ ] O1 accept that the script now keeps more than before (list in `spec.md`, "Kept now, deleted before") — needs: a yes or no, from the user
+- [x] O1 the script keeps more than before, items of row I7 — user: "так" (2026-12-23)
+- [ ] O2 accept rows I8 and I9, found after O1 was answered — needs: a yes or no, from the user

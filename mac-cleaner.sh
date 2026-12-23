@@ -1162,6 +1162,8 @@ category_app_caches() {
       [[ -e "$child/Chrome" ]] && targets+=("$child/Chrome")
     elif (( ${DENY_NAMES[(Ie)$name]} )) || [[ "$name" == com.apple.* || "$name" == *.ShipIt ]]; then
       denied+=("$name")
+    elif (( SCAN_ONLY )) && [[ "$name" == lima ]] && have limactl && is_category_enabled containers containers; then
+      :   # --scan: the containers category already counts it
     else
       targets+=("$child")
     fi
@@ -1192,7 +1194,7 @@ category_app_caches() {
   targets+=("${studio[@]}")
   _delete_paths "${targets[@]}" || rc=$?
   du_safe "${targets[@]}"
-  finish_cleanup app_caches "$rc" "$before" "$REPLY"
+  finish_cleanup app_caches "$rc" "$before" "$REPLY" "" "${targets[@]}"
 }
 
 # _temp_targets <parent> — put into "reply" the entries of a temp folder that may be
@@ -1581,7 +1583,7 @@ _vm_cleanup_one() {
   run_cmd "$tool prune: $*" "$@" || rc=$?
   (( rc == 0 )) && _VM_PRUNED=1
   du_safe "$disk"
-  finish_cleanup "container_vms tool=$tool" "$rc" "$before" "$REPLY" "$bound"
+  finish_cleanup "container_vms tool=$tool" "$rc" "$before" "$REPLY" "$bound" "$disk"
 }
 
 category_container_vms() {
@@ -1663,7 +1665,7 @@ category_container_vms() {
 
   if have limactl; then
     any=1
-    _vm_cleanup_one lima "$HOME/.lima/_cache" "" limactl prune
+    _vm_cleanup_one lima "$HOME/Library/Caches/lima" "" limactl prune
   else
     log SKIP "category=container_vms tool=lima reason=tool_not_installed"
   fi

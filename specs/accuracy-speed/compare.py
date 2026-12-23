@@ -61,7 +61,7 @@ FILES = [
     "Library/Logs/DiagnosticReports/a.ips", "Library/Logs/DiagnosticReports/Retired/a",
     "Library/IntelligencePlatform/a", f"{AS}/com.apple.wallpaper/aerials/videos/a",
     f"{AS}/com.apple.wallpaper/aerials/thumbnails/a", "Library/Caches/com.apple.SoftwareUpdate/a",
-    ".Trash/a", ".Trash/.b", ".lima/_cache/a", ".colima/_cache/a",
+    ".Trash/a", ".Trash/.b", "Library/Caches/lima/a", ".colima/_cache/a",
     # kept by every category
     ".npm/_npx/keep", ".npmrc", ".expo/state.json", ".gradle/gradle.properties", ".claude/projects/keep",
     "Library/Caches/com.apple.finder/keep", "Library/Caches/App.ShipIt/keep", "Library/Caches/Google/Other/keep",
@@ -92,7 +92,7 @@ STUBS = {
     "ccache": 'rm -rf "$HOME/Library/Caches/ccache"',
     "sccache": "exit 0", "bazel": "exit 0", "gradle": "exit 0", "xcrun": "exit 0",
     "qlmanage": "exit 0", "atsutil": "exit 0", "colima": "exit 0",
-    "limactl": 'rm -rf "$HOME/.lima/_cache"',
+    "limactl": 'rm -rf "$HOME/Library/Caches/lima"',
     "composer": 'rm -rf "$HOME/Library/Caches/composer"',
     "go": 'case "$*" in "env GOMODCACHE") echo "$HOME/gomod" ;; "env GOCACHE") echo "$HOME/gobuild" ;;'
           ' "clean -modcache") rm -rf "$HOME/gomod" ;; "clean -cache") rm -rf "$HOME/gobuild" ;; esac',

@@ -286,11 +286,20 @@ def container_prune_counts_as_a_category(sb):
     stub(sb.bin, "docker", '[ "$1" = info ] || echo "$*" >> "$HOME/docker-calls"')
     stub(sb.bin, "orb", "exit 0")
     put(sb.home / ".orbstack/data/data.img", 1 * MB)
-    put(sb.home / ".lima/_cache/x", 1 * MB)
-    stub(sb.bin, "limactl", 'rm -rf "$HOME/.lima/_cache"')
+    # Lima keeps its downloads in ~/Library/Caches on macOS, where app_caches sees them too.
+    put(sb.home / "Library/Caches/lima/download/x", 1 * MB)
+    stub(sb.bin, "limactl", 'echo "$*" >> "$HOME/lima-calls"; rm -rf "$HOME/Library/Caches/lima"')
+    for only in ("containers,app_caches", "containers", "app_caches"):
+        rc, out = sb.run("--scan", "--only", only)
+        expect(rc == 0 and MB <= scan_total(sb.log) < 1.5 * MB, f"{only}: the Lima cache is not counted once", out)
+        (sb.home / ".mac-cleaner.log").unlink()
+    rc, out = sb.run("--dry-run", "--yes", "--only", "containers,app_caches")
+    expect("already counted in an earlier step" in out, "dry run counts the Lima cache twice", out)
+    (sb.home / ".mac-cleaner.log").unlink()
     rc, out = sb.run("--yes", "--only", "containers")
     expect(rc == 0, f"rc={rc}", out)
     expect(log_has(sb.log, "END", "categories_cleaned=1"), "containers not counted", sb.log)
+    expect((sb.home / "lima-calls").exists(), "Lima was not pruned", out)
     calls = (sb.home / "docker-calls").read_text().splitlines()
     expect("system prune -a -f" in calls, f"Docker was not pruned: {calls}", out)
     expect("--context orbstack builder prune -a -f" in calls and "builder prune -a -f" not in calls,

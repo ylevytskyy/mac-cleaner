@@ -72,11 +72,26 @@ Tidiness
 - Kept now, deleted before: GPT4All chats; files in `~/Library/Logs/DiagnosticReports` other
   than `.ips`, `.diag` and `Retired`; old temp entries that are in use or locked. Left to the
   category that owns them: the pip cache (`python_extras` takes it only without pip) and
-  `/tmp/metro-*`, `haste-map-*`, `react-*` (`expo_metro`, not `temp`).
+  `/tmp/metro-*`, `haste-map-*`, `react-*` (`expo_metro`, not `temp`). Accepted by the user on
+  2026-12-23.
+- Also kept now, not in the list the user saw then:
+  - `user_logs` leaves `CoreSimulator`, `Google`, `JetBrains` and the whole `DiagnosticReports`
+    in `~/Library/Logs` to the categories that own them.
+  - GPT4All: everything except `.gguf` and `.bin` files at the top of its folder (settings, the
+    index of local documents, models in subfolders).
+  - Caches and logs of browsers, editors and Android Studio that run from `~/Applications`.
+  - `temp`: a `TMPDIR` outside `/private/tmp` and `/private/var/folders`; an old entry with a
+    read-only folder or another user's folder inside.
+  - npm: with an empty `~/.npm/_cacache` the step is skipped, so a cache folder set in `.npmrc`
+    is cleaned only by the nvm and Homebrew sweeps.
+- Deleted now, kept before: with another Docker context current, the OrbStack step prunes
+  OrbStack's build cache (before: the build cache of the current context, whatever it was). A
+  `USER` with `/` in it no longer hides the user's own Bazel folder.
 
 ## Deliberately does NOT do
 
-- Add categories, delete anything new, or change a safety exception.
+- Add categories, delete anything new (two corrected targets are listed above), or change a
+  safety exception.
 - Rename log categories (audit M12): scripts may read them.
 - Stop Gradle daemons of other versions (audit M8): that would kill running builds.
 
