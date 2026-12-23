@@ -8,7 +8,7 @@ No daemons, no config, no dependencies beyond the tools whose caches it cleans.
 
 | Category | Path / command |
 |---|---|
-| npm cache | `~/.npm` (also swept across **every nvm-installed Node**, catching per-version `.npmrc` overrides) |
+| npm cache | `~/.npm/_cacache` (also swept across **every nvm-installed Node**, catching per-version `.npmrc` overrides) |
 | yarn cache | `~/Library/Caches/Yarn` (handles both classic v1 and modern Yarn) |
 | pnpm store | `~/Library/pnpm/store` or `~/.pnpm-store` (also offers to remove the orphaned `~/Library/pnpm/store/v3` legacy store left by pnpm 5–8 if pnpm has migrated) |
 | Bun cache | `~/.bun/install/cache` (`bun pm cache rm`) |
@@ -24,11 +24,11 @@ No daemons, no config, no dependencies beyond the tools whose caches it cleans.
 | App builds | Finished `.apk`, `.aab`, `.ipa` and `.xcarchive` builds in known output folders inside `~/Documents/Projects` *(asks once per project; xcarchives require typing `DELETE`; `--yes` skips neither; builds from the last 7 days are kept)* |
 | Expo / Metro | `~/.expo/cache`, `/tmp/metro-*`, `/tmp/haste-map-*`, `/tmp/react-*` |
 | pip cache | `pip3 cache purge` (or `pip cache purge`) |
-| Python toolchain extras | `~/.cache/pre-commit`, `~/Library/Caches/pypoetry`, `~/.cache/pypoetry`, `~/Library/Caches/pip` |
+| Python toolchain extras | `~/.cache/pre-commit`, `~/Library/Caches/pypoetry`, `~/.cache/pypoetry` (and `~/Library/Caches/pip` when pip itself is gone) |
 | Node toolchain extras | `~/Library/Caches/node-gyp`, `~/.npm/_logs` |
 | Trash | `~/.Trash` |
 | App caches | `~/Library/Caches/*` immediate children, denylist-filtered (Apple system, sync state, login-bearing apps preserved) |
-| Temp dirs | `/tmp` and `$TMPDIR` — user-owned entries older than 7 days |
+| Temp dirs | `/tmp` and `$TMPDIR` — your entries older than 7 days; an entry stays if anything in it is newer, locked, read-only, a socket or a pipe; Metro caches in `/tmp` belong to the Expo / Metro row |
 | Dev dotcaches | hardcoded `~/.cache/uv`, `~/.bun/install/cache`, `~/.m2/repository`, `~/.nuget/packages`, `~/.ivy2/cache`, `~/.sbt/boot`, `~/.gradle/{wrapper/dists,daemon}`, `~/.terraform.d/plugin-cache`, `~/.cache/zig`, etc. |
 | JetBrains IDE caches | `~/Library/Caches/JetBrains` — IntelliJ, WebStorm, PyCharm, GoLand, RubyMine, etc.; re-indexed on next IDE launch |
 
@@ -42,7 +42,7 @@ Targets the buckets macOS reports as **"System Data"** (System Settings → Gene
 | CoreSimulator logs | `~/Library/Logs/CoreSimulator` *(runtime and crash logs; skip if Simulator running)* |
 | Xcode test/playground devices | `~/Library/Developer/{XCTestDevices,XCPGDevices}` *(skip if Xcode running)* |
 | Xcode app cache | `~/Library/Caches/com.apple.dt.Xcode` *(skip if Xcode running)* |
-| Xcode iOS device logs | `~/Library/Developer/Xcode/iOS Device Logs` |
+| Xcode iOS device logs | `~/Library/Developer/Xcode/DeviceLogs` |
 | SwiftPM cache | `swift package purge-cache` (fallback `~/Library/Caches/org.swift.swiftpm`) |
 | clangd index | `~/.cache/clangd` |
 | ccache | `ccache --clear` |
@@ -57,10 +57,10 @@ Targets the buckets macOS reports as **"System Data"** (System Settings → Gene
 | Apple Music stream cache | `~/Library/Caches/com.apple.Music` *(skip if Music running; does NOT contain downloaded songs)* |
 | Mail Downloads | `~/Library/Containers/com.apple.mail/Data/Library/Mail Downloads` *(skip if Mail running)* |
 | Apple Maps tile cache | `~/Library/Containers/com.apple.Maps/Data/Library/Caches/com.apple.Maps/MapTiles` — refetched on next view |
-| Diagnostic reports | `~/Library/Logs/DiagnosticReports` + `/Library/Logs/DiagnosticReports` |
+| Diagnostic reports | `.ips`, `.diag` and retired reports in `~/Library/Logs/DiagnosticReports` + `/Library/Logs/DiagnosticReports`; other files there are kept |
 | macOS Software Update cache (per-user) | `~/Library/Caches/com.apple.SoftwareUpdate` — leftover update download bundles |
 | Time Machine local snapshots | `tmutil thinlocalsnapshots / 999999999999 4` *(removes local 24h restore window; network/external TM unaffected)* |
-| **AI / LLM model caches** | Ollama (`~/.ollama/models`), Hugging Face (`~/.cache/huggingface/{hub,datasets,transformers}`), PyTorch (`~/.cache/torch/{hub,kernels}`), Whisper, LM Studio, GPT4All, Pinokio cache — model blobs only; can be the single biggest reclaim category on AI-experimenting machines |
+| **AI / LLM model caches** | Ollama (`~/.ollama/models`), Hugging Face (`~/.cache/huggingface/{hub,datasets,transformers}`), PyTorch (`~/.cache/torch/{hub,kernels}`), Whisper, LM Studio, GPT4All, Pinokio cache — model files only, GPT4All chats are kept; can be the single biggest reclaim category on AI-experimenting machines |
 | Stale macOS installers | `/Applications/Install macOS *.app` *(per-installer prompt; 12-15 GB each)* |
 | Apple Intelligence platform cache | `~/Library/IntelligencePlatform/` — knowledge graph + per-locale inference artifacts; daemon rebuilds within hours; new in Tahoe 26.x |
 | Wallpaper aerials | `~/Library/Application Support/com.apple.wallpaper/aerials/{videos,thumbnails}` — aerial wallpaper videos and thumbnails; re-downloads on next screensaver activation; manifest preserved |
@@ -71,7 +71,7 @@ Targets the buckets macOS reports as **"System Data"** (System Settings → Gene
 | Instruments cache | `~/Library/Caches/com.apple.dt.Instruments` — Apple `com.apple.*` cache the generic sweep skips; regenerated on launch |
 | Adobe media cache | `~/Library/Application Support/Adobe/Common/Media Cache{, Files}` — Premiere/After Effects/Audition conformed-audio & peak files; rebuilt on project open |
 | Desktop app caches | `~/Library/Application Support/Figma/{Desktop,DesktopProfile}` + `Steam/{appcache,steamapps/shadercache}` — cloud-backed render cache & recompilable shaders |
-| User & crash logs | `~/Library/Logs` + `~/Library/Application Support/CrashReporter` — regenerated as new events occur |
+| User & crash logs | contents of `~/Library/Logs` + `~/Library/Application Support/CrashReporter` — regenerated as new events occur; log folders with their own category (CoreSimulator, DiagnosticReports, Google, JetBrains) are left to it |
 | QuickLook thumbnails | `qlmanage -r cache` — Finder/Quick Look thumbnail cache; rebuilt on next preview |
 | Font cache (user) | `atsutil databases -removeUser` — user font registration DB; rebuilt by fontd |
 | **iOS device backups** | `~/Library/Application Support/MobileSync/Backup` — **irreplaceable user data, not a cache**; lists each backup (device, date, size) then requires typing `DELETE`; `--yes` does NOT bypass |
@@ -111,7 +111,13 @@ You can target specific categories or entire groups using `--only` or `--skip` w
 - **Scan specific group:** `./mac-cleaner.sh --scan --only browsers`
 - **Skip heavy or sensitive categories:** `./mac-cleaner.sh --skip archives,ios_backups,timemachine`
 
-Run `./mac-cleaner.sh --list` to inspect all keys and group mappings.
+Run `./mac-cleaner.sh --list` to inspect all keys and group mappings. An unknown or empty value (`--only ""`) is an error, so a script with an unset variable never cleans everything.
+
+### Reading the numbers
+
+- `--scan` sizes all categories at the same time. A row marked `≤` is an upper bound: pnpm and the container tools decide themselves what goes, so these rows have their own sum and are not in the total. The Homebrew row is Homebrew's own estimate. The cache of a running app is shown with a note and is not in the total either: a real run skips it until you close the app.
+- `--dry-run` ends with what could be freed. Files that two steps would clean count once.
+- After a real run the summary shows the sum of deleted file sizes and the measured change in free disk space. The second number can be smaller: APFS clones and snapshots share disk space.
 
 Категорія `browsers` також охоплює кеші **Devin і Devin - Next** та
 `CachedExtensionVSIXs` у **VS Code, VS Code Insiders, Cursor, Windsurf,
@@ -130,7 +136,7 @@ For each category during an interactive run:
 3. Deletes, then reports the bytes actually freed.
 4. Logs the event to `~/.mac-cleaner.log` (one line per action, with a per-run id).
 
-At the end you get a summary: total bytes freed and number of categories cleaned.
+At the end you get a summary: total bytes freed, number of categories cleaned, and free disk space before and after.
 
 ## Safety
 
@@ -139,7 +145,7 @@ At the end you get a summary: total bytes freed and number of categories cleaned
 - **App builds may not be reproducible exactly.** Only files in an allowlist of output folders are offered, such as `builds/`, `build/outputs/` and `app/release/`. Anything tracked by git, outside a git repository, reached through a symlink or inside an `rnd` folder is left alone. Each build is checked again right before it is deleted. An xcarchive may hold the only symbols for reading crash reports, so deleting one requires typing `DELETE`. Full rules: [`specs/app-builds/spec.md`](specs/app-builds/spec.md). Preview: `./mac-cleaner.sh --dry-run --only app_builds`.
 - **`sudo` is used in exactly one place** — the opt-in System maintenance step (`purge` / `mdutil`), which reclaims no disk and is excluded from the freed total. Everything else runs as your user.
 - `--dry-run` prints every command it *would* run, deletes nothing (including the `sudo` maintenance commands).
-- **Graceful abort:** Pressing `Ctrl-C` at any time is caught by a `SIGINT` handler, printing a summary of what was freed so far before exiting cleanly.
+- **Graceful abort:** `Ctrl-C`, a closed terminal and `kill` are all caught: the script prints what was freed so far and leaves an `ABORT` line in the log.
 - **EOF & pipe safe:** All confirmation prompts safely handle EOF (`ans=""`), preventing unexpected aborts under `set -e` in non-interactive pipelines.
 - **In-memory size caching:** Repeated directory size calculations are cached per path within each run to prevent redundant multi-gigabyte disk walks.
 - Gradle: the script stops `gradle --stop` (or kills `GradleDaemon` / `KotlinCompileDaemon`) before deleting, because a half-deleted Gradle cache produces broken Android builds. If a delete partially fails, the script tells you loudly and gives you the recovery command.
