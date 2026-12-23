@@ -1,6 +1,6 @@
 # Task: accuracy-speed
 
-Status: blocked
+Status: done
 Template: full
 Lane: refactor
 Modules: none
@@ -36,8 +36,8 @@ Make the numbers and results of mac-cleaner.sh true, make it faster, and give ea
 | I5 | Editor cache rules, including the Devin exceptions (side effect) | `mac-cleaner.sh:2158-2227` | `mac-cleaner.sh` _browser_clean_electron | preserved | D4, D2 |
 | I6 | --scan and --dry-run delete nothing (side effect) | `mac-cleaner.sh` run_cmd | same | preserved | D1, D2 |
 | I7 | Deletes GPT4All chats, old temp entries in use or locked, files in `~/Library/Logs/DiagnosticReports` other than `.ips`, `.diag`, `Retired`; `python_extras` takes the pip cache and `temp` the Metro caches in /tmp (side effect) | `mac-cleaner.sh` category_llm_caches, category_temp, category_user_logs, category_python_extras | kept, or left to the category that owns it | removed | user: "так" (2026-12-23) |
-| I8 | `user_logs` deletes `CoreSimulator`, `Google`, `JetBrains` and all of `DiagnosticReports` in `~/Library/Logs`; `llm` deletes the whole GPT4All folder; caches of apps running from `~/Applications` are deleted; `temp` cleans any TMPDIR and entries with a read-only folder; npm cleans a custom cache folder when `~/.npm` is not empty (side effect) | `mac-cleaner.sh` category_user_logs, category_llm_caches, category_browser_caches, category_app_caches, category_android_studio_logs, category_temp, category_npm_cache | kept, or left to the category that owns it; list in `spec.md` | open | O2 |
-| I9 | The OrbStack step prunes the build cache of the current Docker context; a `USER` with `/` points the Bazel step at another path (side effect) | `mac-cleaner.sh` category_container_vms, category_bazel | OrbStack asked by name; own Bazel folder | open | O2 |
+| I8 | `user_logs` deletes `CoreSimulator`, `Google`, `JetBrains` and all of `DiagnosticReports` in `~/Library/Logs`; `llm` deletes the whole GPT4All folder; caches of apps running from `~/Applications` are deleted; `temp` cleans any TMPDIR and entries with a read-only folder; npm cleans a custom cache folder when `~/.npm` is not empty (side effect) | `mac-cleaner.sh` category_user_logs, category_llm_caches, category_browser_caches, category_app_caches, category_android_studio_logs, category_temp, category_npm_cache | kept, or left to the category that owns it; list in `spec.md` | removed | user: "так" (2026-12-23) |
+| I9 | The OrbStack step prunes the build cache of the current Docker context; a `USER` with `/` points the Bazel step at another path (side effect) | `mac-cleaner.sh` category_container_vms, category_bazel | OrbStack asked by name; own Bazel folder | removed | user: "так" (2026-12-23) |
 
 ## Done criteria
 
@@ -65,10 +65,10 @@ Make the numbers and results of mac-cleaner.sh true, make it faster, and give ea
 ### Verify
 - [x] Security report lines recorded (`pipeline/security.md`)
 - [x] Every criterion row points at an evidence row that ran its command
-- [ ] Refute pass walked this file row by row (`pipeline/task-file.md`)
+- [x] Refute pass walked this file row by row (`pipeline/task-file.md`)
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
@@ -86,7 +86,7 @@ Make the numbers and results of mac-cleaner.sh true, make it faster, and give ea
 - Incident during the build: the first run of smoke.py on the previous script had no OS isolation. Its `--yes --only=` scenario ran every category and removed the user font registry (`atsutil`, seen in the system log) and the `.ips`/`.diag` files in /Library/Logs/DiagnosticReports on this Mac. The other categories that reach outside HOME had nothing to delete: no local snapshots, no macOS installers (both in that run's output), no `/tmp/metro-*` in the scan before it, no QuickLook cache folder, and the simulator device folder is unchanged since 09:32 that day. Since then every scenario of smoke.py and compare.py runs under sandbox-exec, checked before the first one starts.
 
 ## Criteria changes
-- R2: the exception "two files kept on purpose" was true for the compare.py home (E3) only; it now points at rows I7, I8 and I9. user: "так" (2026-12-23), the reply to "Скрипт тепер залишає дещо з того, що раніше видаляв" with the I7 items listed and "Залишаємо так?". The reply does not cover I8 and I9, which that list left out: O2.
+- R2: the exception "two files kept on purpose" was true for the compare.py home (E3) only; it now points at rows I7, I8 and I9. user: "так" (2026-12-23), the reply to "Скрипт тепер залишає дещо з того, що раніше видаляв" with the I7 items listed and "Залишаємо так?". The reply did not cover I8 and I9, which that list left out; they were listed in a second question, "Приймаєш і ці зміни?", answered user: "так" (2026-12-23).
 
 ## Refute pass
 Refute pass: by independent code-reviewer agent, report `evidence/refute.json`
@@ -96,4 +96,4 @@ Not from a ticket.
 
 ## Open items and blockers
 - [x] O1 the script keeps more than before, items of row I7 — user: "так" (2026-12-23)
-- [ ] O2 accept rows I8 and I9, found after O1 was answered — needs: a yes or no, from the user
+- [x] O2 rows I8 and I9, found after O1 was answered — user: "так" (2026-12-23)

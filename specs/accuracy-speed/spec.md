@@ -74,7 +74,7 @@ Tidiness
   category that owns them: the pip cache (`python_extras` takes it only without pip) and
   `/tmp/metro-*`, `haste-map-*`, `react-*` (`expo_metro`, not `temp`). Accepted by the user on
   2026-12-23.
-- Also kept now, not in the list the user saw then:
+- Also kept now (accepted by the user on 2026-12-23, in a second question):
   - `user_logs` leaves `CoreSimulator`, `Google`, `JetBrains` and the whole `DiagnosticReports`
     in `~/Library/Logs` to the categories that own them.
   - GPT4All: everything except `.gguf` and `.bin` files at the top of its folder (settings, the
@@ -84,7 +84,7 @@ Tidiness
     read-only folder or another user's folder inside.
   - npm: with an empty `~/.npm/_cacache` the step is skipped, so a cache folder set in `.npmrc`
     is cleaned only by the nvm and Homebrew sweeps.
-- Deleted now, kept before: with another Docker context current, the OrbStack step prunes
+- Deleted now, kept before (accepted in the same reply): with another Docker context current, the OrbStack step prunes
   OrbStack's build cache (before: the build cache of the current context, whatever it was). A
   `USER` with `/` in it no longer hides the user's own Bazel folder.
 
