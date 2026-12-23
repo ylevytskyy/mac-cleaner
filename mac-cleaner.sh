@@ -1,9 +1,10 @@
 #!/usr/bin/env zsh
 # mac-cleaner — interactive macOS developer-cache cleaner
-# Usage: ./mac-cleaner.sh [--dry-run] [--yes|-y] [--help|-h]
+# Usage: ./mac-cleaner.sh [options] — see --help and --list
 
 set -euo pipefail
 setopt nullglob
+zmodload zsh/datetime
 
 # ── globals ──────────────────────────────────────────────
 DRY_RUN=0
@@ -12,6 +13,7 @@ PREPARE_PNPM=0
 INCLUDE_VOLUMES=0
 SCAN_ONLY=0
 SCAN_TOTAL=0
+SCAN_UPPER=0    # sum of the rows marked "≤", kept out of SCAN_TOTAL
 SCAN_COUNT=0
 LIST_CATEGORIES=0
 ONLY_CATEGORIES=""
@@ -22,6 +24,13 @@ RUN_ID="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 SCRIPT_NAME="${${ZSH_ARGZERO:-$0}:t}"
 TOTAL_FREED=0
 CATEGORIES_CLEANED=0
+DRY_TOTAL=0     # what a --dry-run could have freed, and in how many categories
+DRY_COUNT=0
+LOG_FAILED=0
+SCAN_BLOCKED_BY=""   # --scan: the running app that keeps this category from being cleaned
+DRY_UPPER=0     # sum of the sizes that are only an upper bound, kept out of DRY_TOTAL
+typeset -A DRY_PATHS   # paths whose size is already in one of these totals
+CLEANUP_SKIPPED=0
 
 # ── colors ───────────────────────────────────────────────
 if [[ -t 1 ]]; then
@@ -31,17 +40,23 @@ else
   C_RESET=""; C_BOLD=""; C_DIM=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""
 fi
 
-handle_sigint() {
-  trap - INT
-  printf '\n\n%sCleanup interrupted by user (Ctrl-C).%s\n' "$C_YELLOW" "$C_RESET"
+handle_signal() {
+  # handle_signal <exit code> <reason>
+  trap - INT TERM HUP
+  # Ctrl-C reaches the whole process group, "kill" only this process: stop the
+  # categories that --scan started.
+  if (( SCAN_ONLY )); then pkill -P $$ 2>/dev/null || true; fi
+  log ABORT "freed_total=$TOTAL_FREED categories_cleaned=$CATEGORIES_CLEANED"
+  printf '\n\n%sCleanup interrupted: %s.%s\n' "$C_YELLOW" "$2" "$C_RESET"
   if (( CATEGORIES_CLEANED > 0 )); then
     printf '  Freed %s%s%s across %d categories before interrupt\n' \
       "$C_GREEN" "$(human_size "$TOTAL_FREED")" "$C_RESET" "$CATEGORIES_CLEANED"
   fi
-  log ABORT "freed_total=$TOTAL_FREED categories_cleaned=$CATEGORIES_CLEANED"
-  exit 130
+  exit "$1"
 }
-trap handle_sigint INT
+trap 'handle_signal 130 "Ctrl-C"' INT
+trap 'handle_signal 143 "the script was told to stop"' TERM
+trap 'handle_signal 129 "the terminal was closed"' HUP
 
 usage() {
   cat <<EOF
@@ -52,12 +67,13 @@ Usage:
 
 Flags:
   --scan              Fast read-only scan: show reclaimable space without cleaning.
+                      Rows marked "≤" are upper bounds and are not in the total.
   --only <cats>       Clean only specified categories or groups (comma-separated).
   --skip <cats>       Skip specified categories or groups (comma-separated).
   --list              List all available category keys and groups, then exit.
   --dry-run           Show what would be deleted without deleting. Still prompts.
   --yes, -y           Skip y/N prompts (Xcode Archives & iOS backups still double-prompt;
-                      sudo maintenance and npm global upgrades always ask).
+                      app builds, sudo maintenance and npm global upgrades always ask).
   --prepare-for-pnpm  Clean only npm/yarn caches across nvm + brew Node versions; skip everything else.
   --include-volumes   Also prune Docker/Podman named volumes (DESTROYS DATA). Off by default.
   --help, -h          This message.
@@ -66,7 +82,111 @@ Log: ${LOG_FILE}
 EOF
 }
 
+# ── category registry ────────────────────────────────────
+#
+# The only list of categories: --list, the names accepted by --only / --skip and
+# the run order all come from it. Row: key | groups (comma-separated) | function |
+# description. Order: smaller/safer first → bigger dev-tool wins → version audit.
+typeset -a CATEGORIES=(
+  # Node / JavaScript
+  "npm_nvm|node|category_npm_yarn_all_nvm|npm/yarn caches across all nvm Node versions"
+  "npm_brew|node|category_npm_yarn_all_brew|npm/yarn caches across all brew Node formulas"
+  "npm|node|category_npm_cache|npm package download & tarball cache (~/.npm/_cacache)"
+  "yarn|node|category_yarn_cache|yarn classic & modern cache (~/Library/Caches/Yarn)"
+  "pnpm|node|category_pnpm_store|pnpm content-addressable store"
+  "bun|node|category_bun_cache|Bun package manager cache (~/.bun/install/cache)"
+  "deno|node|category_deno_cache|Deno module, npm & compiler cache (~/Library/Caches/deno)"
+  "node_extras|node|category_node_extras|node-gyp, npm logs"
+  # Python
+  "uv|python|category_uv_cache|uv Python package, wheel & venv cache (~/.cache/uv)"
+  "pip|python|category_pip_cache|pip package cache"
+  "python_extras|python|category_python_extras|pre-commit, Poetry"
+  # Homebrew
+  "brew|system|category_brew|Homebrew downloads, old versions, autoremove"
+  # Xcode & iOS
+  "deriveddata|xcode|category_xcode_derived|Xcode DerivedData"
+  "archives|xcode|category_xcode_archives|Xcode Archives (double-prompted)"
+  "ios_sim|xcode|category_ios_sim|iOS Simulator unavailable runtimes"
+  "coresimulator|xcode|category_coresimulator_caches|iOS Simulator dyld caches"
+  "coresimulator_logs|xcode|category_coresimulator_logs|iOS Simulator runtime and crash logs"
+  "xctest|xcode|category_xctest_xcpg_devices|Xcode test and playground devices"
+  "xcode_dt|xcode|category_xcode_dt_cache|Xcode app cache"
+  "xcode_logs|xcode|category_xcode_device_logs|Xcode iOS device logs"
+  "xcode_previews|xcode|category_xcode_previews|SwiftUI preview simulator device sets"
+  "xcode_devicesupport|xcode|category_xcode_devicesupport|Xcode per-OS-version debug symbols"
+  "xcode_docs|xcode|category_xcode_docs|Xcode documentation caches and docsets"
+  "instruments|xcode|category_instruments_cache|Xcode Instruments cache"
+  # Mobile
+  "cocoapods|mobile|category_cocoapods|CocoaPods cache"
+  "gradle|mobile|category_gradle|Gradle caches (stops daemons first)"
+  "android_build|mobile|category_android_build|Android build cache"
+  "android_studio_logs|mobile|category_android_studio_logs|Android Studio & JetBrains IDE logs"
+  "expo_metro|mobile|category_expo_metro|Expo and Metro bundler caches"
+  "app_builds|mobile|category_app_builds|App builds in ~/Documents/Projects (always asks)"
+  # Languages & dev tools
+  "swiftpm|dev|category_swiftpm|Swift Package Manager cache"
+  "clangd|dev|category_clangd_index|clangd index"
+  "ccache|dev|category_ccache|ccache compiler cache"
+  "sccache|dev|category_sccache|sccache shared compiler cache"
+  "cargo|dev|category_cargo_registry|Cargo package & git cache"
+  "go|dev|category_go_caches|Go module & build cache"
+  "composer|dev|category_composer|PHP Composer cache"
+  "bazel|dev|category_bazel|Bazel cache"
+  "jetbrains|dev|category_jetbrains_caches|JetBrains IDE caches"
+  # Containers & VMs
+  "containers|containers|category_container_vms|Docker, OrbStack, Colima, Lima, Podman VMs"
+  # Browsers & web apps
+  "browsers|browsers|category_browser_caches|Safari, Chrome, Arc, Edge, Brave, Firefox, Slack, Electron"
+  # AI
+  "claude|ai|category_claude_cache|Claude Code CLI temporary caches & snapshots"
+  "llm|ai|category_llm_caches|Ollama, Hugging Face, PyTorch, Whisper, LM Studio"
+  # Desktop apps & media
+  "adobe|media,apps|category_adobe_media_cache|Adobe Premiere/After Effects media cache"
+  "desktop_apps|apps|category_desktop_app_caches|Figma, Steam shader & app caches"
+  # Generic caches, logs, system data & user data
+  "app_caches|system|category_app_caches|macOS ~/Library/Caches immediate children (filtered)"
+  "temp|system|category_temp|User-owned temp files older than 7 days"
+  "dev_dotcaches|system|category_dev_dotcaches|Dev dotfolder caches (~/.cache, ~/.m2, etc.)"
+  "user_logs|system|category_user_logs|App and crash logs (~/Library/Logs)"
+  "quicklook|system|category_quicklook_cache|QuickLook thumbnail cache"
+  "fonts|system|category_font_cache|User font cache"
+  "music|system|category_apple_music_stream_cache|Apple Music stream cache"
+  "mail_downloads|system|category_mail_downloads|Mail Downloads"
+  "maps_tiles|system|category_apple_maps_tiles|Apple Maps tile cache"
+  "diagnostic_reports|system|category_diagnostic_reports|macOS diagnostic & crash reports"
+  "intelligence_platform|system|category_intelligence_platform|Apple Intelligence platform cache"
+  "wallpaper|system|category_wallpaper_aerials|Wallpaper aerial videos and thumbnails"
+  "software_update|system|category_macos_software_update|macOS Software Update cache"
+  "timemachine|system|category_tm_local_snapshots|Time Machine local snapshots"
+  "macos_installers|system|category_macos_installers|Stale macOS installers (/Applications)"
+  "ios_backups|userdata|category_ios_backups|iOS device backups (double-prompted)"
+  "trash|system|category_trash|macOS Trash (~/.Trash)"
+  # Version audit & maintenance
+  "tool_versions|audit|check_tool_versions|Audit npm, yarn, pnpm tool versions"
+  "npm_globals|audit|check_outdated_globals|Audit outdated global npm packages"
+  "system_maintenance|system|category_system_maintenance|Free inactive RAM (purge) & rebuild Spotlight (sudo)"
+)
+
+# Group | description. Every group used above needs a row here.
+typeset -a CATEGORY_GROUPS=(
+  "node|All Node/JS package manager caches (npm, yarn, pnpm, bun, deno)"
+  "python|Python package and toolchain caches (pip, uv, poetry, pre-commit)"
+  "xcode|All Xcode, iOS Simulator, and developer caches"
+  "mobile|Android, Gradle, CocoaPods, and Expo caches"
+  "dev|Language & build tools (Rust, Go, Swift, C++, Bazel, JetBrains)"
+  "containers|Docker, OrbStack, Colima, Lima, Podman VM disks & caches"
+  "browsers|Browser & Electron desktop app caches"
+  "ai|Ollama, Hugging Face, PyTorch, Claude Code caches"
+  "apps|Desktop application caches (Figma, Steam, Adobe)"
+  "media|Media application caches (Adobe)"
+  "system|macOS app caches, temp, logs, updates, snapshots, trash"
+  "userdata|User personal data (iOS backups)"
+  "audit|Tool version checks and outdated global packages"
+)
+
 list_categories() {
+  local row
+  local -a col
   cat <<EOF
 mac-cleaner — Available Categories and Groups
 
@@ -76,85 +196,34 @@ Usage with --only / --skip:
 
 Key                   Group        Description
 ────────────────────  ───────────  ───────────────────────────────────────────────────
-npm_nvm               node         npm/yarn caches across all nvm Node versions
-npm_brew              node         npm/yarn caches across all brew Node formulas
-npm                   node         npm package download & tarball cache (~/.npm)
-yarn                  node         yarn classic & modern cache (~/Library/Caches/Yarn)
-pnpm                  node         pnpm content-addressable store
-bun                   node         Bun package manager cache (~/.bun/install/cache)
-deno                  node         Deno module, npm & compiler cache (~/Library/Caches/deno)
-uv                    python       uv Python package, wheel & venv cache (~/.cache/uv)
-pip                   python       pip package cache
-python_extras         python       pre-commit, poetry, pip cache extras
-node_extras           node         node-gyp, npm logs
-brew                  system       Homebrew downloads, old versions, autoremove
-deriveddata           xcode        Xcode DerivedData
-archives              xcode        Xcode Archives (double-prompted)
-ios_sim               xcode        iOS Simulator unavailable runtimes
-coresimulator         xcode        iOS Simulator dyld caches
-coresimulator_logs    xcode        iOS Simulator runtime and crash logs
-xctest                xcode        Xcode test and playground devices
-xcode_dt              xcode        Xcode app cache
-xcode_logs            xcode        Xcode iOS device logs
-xcode_previews        xcode        SwiftUI preview simulator device sets
-xcode_devicesupport   xcode        Xcode per-OS-version debug symbols
-xcode_docs            xcode        Xcode documentation caches and docsets
-instruments           xcode        Xcode Instruments cache
-cocoapods             mobile       CocoaPods cache
-gradle                mobile       Gradle caches (stops daemons first)
-android_build         mobile       Android build cache
-android_studio_logs   mobile       Android Studio & JetBrains IDE logs
-expo_metro            mobile       Expo and Metro bundler caches
-swiftpm               dev          Swift Package Manager cache
-clangd                dev          clangd index
-ccache                dev          ccache compiler cache
-sccache               dev          sccache shared compiler cache
-cargo                 dev          Cargo package & git cache
-go                    dev          Go module & build cache
-composer              dev          PHP Composer cache
-bazel                 dev          Bazel cache
-containers            containers   Docker, OrbStack, Colima, Lima, Podman VMs
-browsers              browsers     Safari, Chrome, Arc, Edge, Brave, Firefox, Slack, Electron
-adobe                 media        Adobe Premiere/After Effects media cache
-desktop_apps          apps         Figma, Steam shader & app caches
-claude                ai           Claude Code CLI temporary caches & snapshots
-llm                   ai           Ollama, Hugging Face, PyTorch, Whisper, LM Studio
-app_caches            system       macOS ~/Library/Caches immediate children (filtered)
-temp                  system       User-owned temp files older than 7 days
-dev_dotcaches         system       Dev dotfolder caches (~/.cache, ~/.m2, etc.)
-user_logs             system       User and crash logs (~/Library/Logs)
-jetbrains             dev          JetBrains IDE caches
-quicklook             system       QuickLook thumbnail cache
-fonts                 system       User font cache
-music                 system       Apple Music stream cache
-mail_downloads        system       Mail Downloads
-maps_tiles            system       Apple Maps tile cache
-diagnostic_reports    system       macOS diagnostic & crash reports
-intelligence_platform system       Apple Intelligence platform cache
-wallpaper             system       Wallpaper aerial videos and thumbnails
-software_update       system       macOS Software Update cache
-timemachine           system       Time Machine local snapshots
-macos_installers      system       Stale macOS installers (/Applications)
-ios_backups           userdata     iOS device backups (double-prompted)
-trash                 system       macOS Trash (~/.Trash)
-tool_versions         audit        Audit npm, yarn, pnpm tool versions
-npm_globals           audit        Audit outdated global npm packages
-system_maintenance    system       Free inactive RAM (purge) & rebuild Spotlight (sudo)
-
-Groups:
-  node        All Node/JS package manager caches (npm, yarn, pnpm, bun, deno)
-  python      Python package and toolchain caches (pip, uv, poetry, pre-commit)
-  xcode       All Xcode, iOS Simulator, and developer caches
-  mobile      Android, Gradle, CocoaPods, and Expo caches
-  dev         Language & build tools (Rust, Go, Swift, C++, Bazel, JetBrains)
-  containers  Docker, OrbStack, Colima, Lima, Podman VM disks & caches
-  browsers    Browser & Electron desktop app caches
-  ai          Ollama, Hugging Face, PyTorch, Claude Code caches
-  apps        Desktop application caches (Figma, Steam, Adobe)
-  system      macOS app caches, temp, logs, updates, snapshots, trash
-  userdata    User personal data (iOS backups)
-  audit       Tool version checks and outdated global packages
 EOF
+  for row in "${CATEGORIES[@]}"; do
+    col=("${(@s:|:)row}")
+    printf '%-21s %-12s %s\n' "$col[1]" "$col[2]" "$col[4]"
+  done
+  printf '\nGroups:\n'
+  for row in "${CATEGORY_GROUPS[@]}"; do
+    printf '  %-11s %s\n' "${row%%|*}" "${row#*|}"
+  done
+}
+
+# set_category_filter <--only|--skip> <list> — check the names and store the filter.
+# An empty list is an error: "--only $CATS" with CATS unset must not clean everything.
+set_category_filter() {
+  local flag="$1" list="$2" item
+  local -a items=(${(s:,:)list})
+  local -a known=("${(@)CATEGORIES%%|*}" "${(@)CATEGORY_GROUPS%%|*}")
+  if (( ${#items} == 0 )); then
+    echo "Error: $flag requires a category list" >&2
+    exit 2
+  fi
+  for item in "${items[@]}"; do
+    if (( ! ${known[(Ie)$item]} )); then
+      echo "Unknown category: $item (see --list)" >&2
+      exit 2
+    fi
+  done
+  if [[ "$flag" == --only ]]; then ONLY_CATEGORIES="$list"; else SKIP_CATEGORIES="$list"; fi
 }
 
 while (( $# > 0 )); do
@@ -165,22 +234,12 @@ while (( $# > 0 )); do
     --include-volumes) INCLUDE_VOLUMES=1 ;;
     --scan)    SCAN_ONLY=1 ;;
     --list)    LIST_CATEGORIES=1 ;;
-    --only)
+    --only|--skip)
+      (( $# > 1 )) || { echo "Error: $1 requires a category list" >&2; exit 2; }
+      set_category_filter "$1" "$2"
       shift
-      [[ $# -gt 0 ]] || { echo "Error: --only requires a category list" >&2; exit 2; }
-      ONLY_CATEGORIES="$1"
       ;;
-    --only=*)
-      ONLY_CATEGORIES="${1#*=}"
-      ;;
-    --skip)
-      shift
-      [[ $# -gt 0 ]] || { echo "Error: --skip requires a category list" >&2; exit 2; }
-      SKIP_CATEGORIES="$1"
-      ;;
-    --skip=*)
-      SKIP_CATEGORIES="${1#*=}"
-      ;;
+    --only=*|--skip=*) set_category_filter "${1%%=*}" "${1#*=}" ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown flag: $1" >&2; usage; exit 2 ;;
   esac
@@ -192,37 +251,17 @@ if (( LIST_CATEGORIES )); then
   exit 0
 fi
 
-# Keys and groups accepted by --only / --skip (must match list_categories + run_cat calls in main).
-VALID_CATEGORY_KEYS="npm_nvm npm_brew npm yarn pnpm bun deno uv pip python_extras node_extras brew \
-deriveddata archives ios_sim coresimulator coresimulator_logs xctest xcode_dt xcode_logs xcode_previews \
-xcode_devicesupport xcode_docs instruments cocoapods gradle android_build android_studio_logs expo_metro \
-swiftpm clangd ccache sccache cargo go composer bazel containers browsers adobe desktop_apps claude llm \
-app_caches temp dev_dotcaches user_logs jetbrains quicklook fonts music mail_downloads maps_tiles \
-diagnostic_reports intelligence_platform wallpaper software_update timemachine macos_installers \
-ios_backups trash tool_versions npm_globals system_maintenance \
-node python xcode mobile dev containers browsers media apps ai system userdata audit"
-
-validate_category_list() {
-  local item
-  for item in "${(@s:,:)1}"; do
-    [[ -z "$item" ]] && continue
-    if [[ " $VALID_CATEGORY_KEYS " != *" $item "* ]]; then
-      echo "Unknown category: $item (see --list)" >&2
-      exit 2
-    fi
-  done
-}
-if [[ -n "$ONLY_CATEGORIES" ]]; then validate_category_list "$ONLY_CATEGORIES"; fi
-if [[ -n "$SKIP_CATEGORIES" ]]; then validate_category_list "$SKIP_CATEGORIES"; fi
-
 # ── helpers ──────────────────────────────────────────────
 
 log() {
   # log <EVENT> <key=value>...
-  local event="$1"; shift
-  local ts
-  ts="$(date "+%Y-%m-%dT%H:%M:%S%z")"
-  printf '%s  %-7s run=%s %s\n' "$ts" "$event" "$RUN_ID" "$*" >> "$LOG_FILE"
+  local event="$1" ts=""; shift
+  strftime -s ts '%Y-%m-%dT%H:%M:%S%z' "$EPOCHSECONDS"
+  { printf '%s  %-7s run=%s %s\n' "$ts" "$event" "$RUN_ID" "$*" >> "$LOG_FILE" } 2>/dev/null && return 0
+  # A full disk is a reason to clean, not to stop.
+  (( LOG_FAILED )) || printf '  %sWARNING:%s cannot write to %s, going on without a log\n' \
+    "$C_YELLOW" "$C_RESET" "$LOG_FILE" >&2
+  LOG_FAILED=1
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -237,20 +276,68 @@ human_size() {
   fi
 }
 
+# du_safe <path>... — set REPLY to the total size of the paths in bytes. Missing
+# paths count as 0. Sizes are cached until something is deleted. The result is in
+# REPLY and not on stdout because a $(...) subshell would lose the cache.
 du_safe() {
-  # echo size-in-bytes of path, 0 if missing (cached within run)
-  local path="$1"
-  if [[ ! -e "$path" ]]; then echo 0; return; fi
-  if [[ -n "${DU_CACHE[$path]:-}" ]]; then
-    echo "${DU_CACHE[$path]}"
-    return
+  local p="" out=""
+  local -i total=0 i=0
+  local -a todo=() lines=()
+  for p in "$@"; do
+    [[ -e "$p" && -z "${DU_CACHE[$p]:-}" ]] && todo+=("$p")
+  done
+  if (( ${#todo} > 1 )); then
+    # One du for all paths prints one line per path, in order. Any other number
+    # of lines (a newline in a name, a path that vanished) is measured one by one.
+    lines=("${(@f)$(/usr/bin/du -sk -- "${todo[@]}" 2>/dev/null)}") || true
+    if (( ${#lines} == ${#todo} )); then
+      for (( i = 1; i <= ${#todo}; i++ )); do
+        out="${lines[i]%%[^0-9]*}"
+        DU_CACHE[${todo[i]}]=$(( ${out:-0} * 1024 ))
+      done
+    fi
   fi
-  # du -sk gives KB; multiply by 1024. Use BSD du (macOS default).
-  local kb=""
-  kb="$( (/usr/bin/du -sk "$path" 2>/dev/null || true) | /usr/bin/awk '{print $1}' )"
-  local bytes="$(( ${kb:-0} * 1024 ))"
-  DU_CACHE[$path]="$bytes"
-  echo "$bytes"
+  for p in "$@"; do
+    [[ -e "$p" ]] || continue
+    if [[ -z "${DU_CACHE[$p]:-}" ]]; then
+      out="$(/usr/bin/du -sk -- "$p" 2>/dev/null)" || true
+      out="${out%%[^0-9]*}"
+      DU_CACHE[$p]=$(( ${out:-0} * 1024 ))
+    fi
+    total+=${DU_CACHE[$p]}
+  done
+  REPLY=$total
+}
+
+# is_file_locked <path> — returns 0 if another process currently holds an flock
+# on <path>, 1 if unlocked, missing, or uncheckable.
+is_file_locked() {
+  setopt local_options no_err_exit
+  local p="$1"   # not "path": zsh ties that name to PATH
+  [[ -f "$p" ]] || return 1
+  if [[ -x /usr/bin/perl ]]; then
+    /usr/bin/perl -MFcntl=:flock -e '
+      open my $fh, "<", $ARGV[0] or exit 1;
+      exit(flock($fh, LOCK_EX | LOCK_NB) ? 1 : 0);
+    ' "$p" 2>/dev/null
+    return $?
+  fi
+  if have python3; then
+    python3 -c '
+import fcntl, sys
+try:
+    f = open(sys.argv[1], "rb")
+except OSError:
+    sys.exit(1)
+try:
+    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    sys.exit(1)
+except BlockingIOError:
+    sys.exit(0)
+' "$p" 2>/dev/null
+    return $?
+  fi
+  return 1
 }
 
 confirm() {
@@ -278,12 +365,15 @@ confirm_explicit() {
 
 run_cmd() {
   # run_cmd <desc> <cmd...>  — respects DRY_RUN, returns cmd's rc
+  # Commands use "zsh -f": without it every one of them would load ~/.zshenv.
   # local_options restores the caller's errexit state on return. A bare
   # `set -e` here would re-arm errexit inside run_cat's `set +e` region, and
   # the next failing call would then abort the whole run.
   setopt local_options no_err_exit
   local desc="$1"; shift
   if (( DRY_RUN )); then
+    # A command that is a function of this script means nothing to the reader.
+    (( ${+functions[$1]} )) && set -- "$desc"
     printf '  %s[dry-run]%s %s\n' "$C_DIM" "$C_RESET" "$*"
     return 0
   fi
@@ -294,50 +384,27 @@ run_cmd() {
   return $rc
 }
 
+free_disk_bytes() {
+  # Free space on the disk that holds HOME. Unlike the sum of file sizes, it is not
+  # misled by APFS clones and snapshots, which share disk space.
+  local kb
+  kb="$(df -k "$HOME" 2>/dev/null | /usr/bin/awk 'NR == 2 { print $4 }')" || true
+  [[ "$kb" == <-> ]] || kb=0
+  echo $(( kb * 1024 ))
+}
+
 section() {
   printf '\n%s── %s %s%s\n' "$C_BOLD" "$1" "$(printf -- '─%.0s' {1..30})" "$C_RESET"
 }
 
 is_category_enabled() {
-  local key="$1"
-  local -a groups=("${(@s:,:)2}")
-  local item="" g="" matched=0
-
-  # If --prepare-for-pnpm is active, only allow node/npm/yarn categories
-  if (( PREPARE_PNPM )); then
-    case "$key" in
-      npm_nvm|npm_brew|npm|yarn) return 0 ;;
-      *) return 1 ;;
-    esac
-  fi
-
-  # Check ONLY_CATEGORIES filter
-  if [[ -n "$ONLY_CATEGORIES" ]]; then
-    matched=0
-    local -a only_items=("${(@s:,:)ONLY_CATEGORIES}")
-    for item in "${only_items[@]}"; do
-      [[ -z "$item" ]] && continue
-      if [[ "$key" == "$item" ]]; then matched=1; break; fi
-      for g in "${groups[@]}"; do
-        if [[ "$g" == "$item" ]]; then matched=1; break 2; fi
-      done
-    done
-    (( matched )) || return 1
-  fi
-
-  # Check SKIP_CATEGORIES filter
-  if [[ -n "$SKIP_CATEGORIES" ]]; then
-    local -a skip_items=("${(@s:,:)SKIP_CATEGORIES}")
-    for item in "${skip_items[@]}"; do
-      [[ -z "$item" ]] && continue
-      if [[ "$key" == "$item" ]]; then return 1; fi
-      for g in "${groups[@]}"; do
-        if [[ "$g" == "$item" ]]; then return 1; fi
-      done
-    done
-  fi
-
-  return 0
+  # is_category_enabled <key> <groups> — apply --prepare-for-pnpm, --only, --skip
+  local -a names=("$1" ${(s:,:)2})
+  local -a only=(${(s:,:)ONLY_CATEGORIES}) skip=(${(s:,:)SKIP_CATEGORIES})
+  if (( PREPARE_PNPM )); then only=(npm_nvm npm_brew npm yarn); fi
+  # ${a:*b} keeps the elements of a that are also in b.
+  local -a wanted=(${names:*only}) unwanted=(${names:*skip})
+  (( ${#only} == 0 || ${#wanted} > 0 )) && (( ${#unwanted} == 0 ))
 }
 
 run_cat() {
@@ -354,157 +421,204 @@ run_cat() {
   return 0
 }
 
-# Failed cleanup: log ERROR, never CLEAN. Bytes that were actually freed before
-# the failure still count toward TOTAL_FREED (not CATEGORIES_CLEANED), so one
-# locked child does not erase a mostly-successful category from the summary.
-# Usage: report_failed_cleanup <log_cat> <rc> <freed_bytes>
-report_failed_cleanup() {
-  local logcat="$1" rc="$2" freed="$3"
-  (( freed < 0 )) && freed=0
-  if (( freed > 0 )); then
-    TOTAL_FREED=$(( TOTAL_FREED + freed ))
-    printf '  %sERROR%s cleanup returned rc=%d, partially freed %s (continuing)\n' \
-      "$C_RED" "$C_RESET" "$rc" "$(human_size "$freed")"
-    log ERROR "category=$logcat rc=$rc partial=true freed_bytes=$freed"
+# ── shared category steps ────────────────────────────────
+#
+# show size → ask → delete → measure → log. Every category goes through these
+# helpers, including the ones with their own flow. <log_cat> is what follows
+# "category=" in the log, so it may carry more fields ("app_builds kind=files").
+
+scan_row() {
+  # scan_row <label> <log_cat> <bytes> [upper] — one line of --scan. "upper": the
+  # tool decides what goes, so the size is only a limit and stays out of the total.
+  # So does a category that a running app blocks (SCAN_BLOCKED_BY).
+  local label="$1" logcat="$2" bytes="$3" bound="${4:-}"
+  (( bytes > 0 )) || return 0
+  printf '  %-36s %s%10s%s%s\n' "$label" "$C_YELLOW" "${bound:+≤ }$(human_size "$bytes")" "$C_RESET" \
+    "${SCAN_BLOCKED_BY:+  $SCAN_BLOCKED_BY is running, not in the total}"
+  if [[ -n "$SCAN_BLOCKED_BY" ]]; then
+    log SCAN "category=$logcat bytes=$bytes blocked=app_running"
+    return 0
+  elif [[ -n "$bound" ]]; then
+    SCAN_UPPER=$(( SCAN_UPPER + bytes ))
   else
-    printf '  %sERROR%s cleanup returned rc=%d (continuing)\n' "$C_RED" "$C_RESET" "$rc"
-    log ERROR "category=$logcat rc=$rc"
+    SCAN_TOTAL=$(( SCAN_TOTAL + bytes ))
   fi
+  SCAN_COUNT=$(( SCAN_COUNT + 1 ))
+  log SCAN "category=$logcat bytes=$bytes${bound:+ bound=upper}"
 }
 
-# category runner: handles the size-show / prompt / delete-and-measure loop.
-# Usage: run_category <name> <description> <path-for-sizing-or-"-"> <cleanup-fn>
+skip_if_running() {
+  # skip_if_running <name> <log_cat> <app> <pgrep args>... — true (and logged) if
+  # the app runs. --scan only reads, so it goes on and marks the row instead.
+  local name="$1" logcat="$2" app="$3"; shift 3
+  pgrep "$@" >/dev/null 2>&1 || return 1
+  if (( SCAN_ONLY )); then
+    SCAN_BLOCKED_BY="$app"
+    return 1
+  fi
+  section "$name"
+  printf '  %s%s is running. Close it and re-run.%s\n' "$C_YELLOW" "$app" "$C_RESET"
+  log SKIP "category=$logcat reason=app_running app=${app// /}"
+}
+
+app_pattern() {
+  # app_pattern <app name> — pgrep -f pattern for an app in /Applications or ~/Applications
+  echo "^(/Applications|/Users/[^/]+/Applications)/$1[.]app/Contents/MacOS/"
+}
+
+offer() {
+  # offer <log_cat> <bytes> [prompt] [upper] — show the size and ask. Fails (and
+  # logs why) when there is nothing to clean or the user declines.
+  local logcat="$1" bytes="$2" prompt="${3:-Clean this?}" bound="${4:-}"
+  printf '  Size: %s%s%s%s\n' "${bound:+up to }" "$C_YELLOW" "$(human_size "$bytes")" "$C_RESET"
+  if (( bytes == 0 )); then
+    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
+    log SKIP "category=$logcat reason=empty"
+    return 1
+  fi
+  confirm "$prompt" && return 0
+  log DECLINE "category=$logcat size_bytes=$bytes"
+  return 1
+}
+
+finish_cleanup() {
+  # finish_cleanup <log_cat> <rc> <bytes before> <bytes after> [upper] [path]...
+  # Report the result and add it to the totals. A failed cleanup is ERROR, never
+  # CLEAN, but the bytes it did free still count toward TOTAL_FREED (not
+  # CATEGORIES_CLEANED). In a dry run, paths that an earlier step already counted
+  # are not counted again: a real run would find them empty.
+  local logcat="$1" rc="$2" before="$3" after="$4" bound="${5:-}"
+  shift $(( $# < 5 ? $# : 5 ))
+  if (( DRY_RUN )); then
+    local p
+    local -i fresh=$before
+    for p in "$@"; do
+      if [[ -n "${DRY_PATHS[$p]:-}" ]]; then
+        du_safe "$p"
+        fresh=$(( fresh - REPLY ))
+      fi
+      DRY_PATHS[$p]=1
+    done
+    log DRYRUN "category=$logcat size_bytes=$before${bound:+ bound=upper}"
+    if (( before == 0 )); then
+      printf '  → dry run: the size is not known in advance\n'
+    elif (( fresh <= 0 )); then
+      printf '  → dry run: %s, already counted in an earlier step\n' "$(human_size "$before")"
+    elif [[ -n "$bound" ]]; then
+      DRY_UPPER=$(( DRY_UPPER + fresh ))
+      printf '  → dry run: would free a part of %s\n' "$(human_size "$fresh")"
+    else
+      DRY_TOTAL=$(( DRY_TOTAL + fresh ))
+      DRY_COUNT=$(( DRY_COUNT + 1 ))
+      printf '  → dry run: would free up to %s\n' "$(human_size "$fresh")"
+    fi
+    return 0
+  fi
+
+  local freed=$(( before > after ? before - after : 0 ))
+  TOTAL_FREED=$(( TOTAL_FREED + freed ))
+  if (( rc != 0 )); then
+    local partial=""
+    (( freed > 0 )) && partial=", partially freed $(human_size "$freed")"
+    printf '  %sERROR%s cleanup returned rc=%d%s (continuing)\n' "$C_RED" "$C_RESET" "$rc" "$partial"
+    log ERROR "category=$logcat rc=$rc${partial:+ partial=true freed_bytes=$freed}"
+    return 0
+  fi
+  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
+  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
+  log CLEAN "category=$logcat freed_bytes=$freed"
+}
+
+count_as_one_category() {
+  # count_as_one_category <CATEGORIES_CLEANED before> <DRY_COUNT before> — for a
+  # category that called finish_cleanup several times (one per browser, app, ...).
+  if (( CATEGORIES_CLEANED > $1 )); then CATEGORIES_CLEANED=$(( $1 + 1 )); fi
+  if (( DRY_COUNT > $2 )); then DRY_COUNT=$(( $2 + 1 )); fi
+}
+
+# The standard category.
+# Usage: run_category <name> <description> <path-for-sizing or "-"> <cleanup-fn> [tool] [upper]
+#   "-"    nothing to measure, the tool decides
+#   tool   command the cleanup needs; without it the category is skipped, not offered
+#   upper  the tool keeps part of what is measured (see scan_row)
 run_category() {
-  local name="$1" desc="$2" size_path="$3" cleanup_fn="$4"
+  local name="$1" desc="$2" size_path="$3" cleanup_fn="$4" tool="${5:-}" bound="${6:-}"
+  _run_category "$name" "$name" "$desc" "$cleanup_fn" "$tool" "$bound" "$size_path"
+}
+
+# The same for several paths: sum their size, prompt once, delete each.
+# Every path must be a literal/hardcoded absolute path (safety rule 1).
+# Usage: run_paths_category <name> <log_cat> <desc> <path>...
+run_paths_category() {
+  local name="$1" logcat="$2" desc="$3"; shift 3
+  _run_category "$name" "$logcat" "$desc" _delete_paths "" "" "$@"
+}
+
+_delete_paths() {
+  local p rc=0
+  for p in "$@"; do
+    [[ -e "$p" ]] || continue
+    run_cmd "rm -rf ${p/#$HOME/~}" /bin/rm -rf -- "$p" || rc=$?
+  done
+  return $rc
+}
+
+# Usage: _run_category <name> <log_cat> <desc> <cleanup-fn> <tool> <upper> <path>...
+# The cleanup function gets the paths as arguments. It may set CLEANUP_SKIPPED=1
+# after logging the reason itself.
+_run_category() {
+  local name="$1" logcat="$2" desc="$3" cleanup_fn="$4" tool="$5" bound="$6"; shift 6
+  local before=0 rc=0 sized=1
+  if [[ "${1:-}" == "-" ]]; then sized=0; shift; fi
 
   if ! typeset -f "$cleanup_fn" >/dev/null; then
     echo "  internal error: cleanup fn '$cleanup_fn' not defined" >&2
     return 1
   fi
 
-  local before=0
-  if [[ "$size_path" != "-" ]]; then
-    before="$(du_safe "$size_path")"
+  if [[ -n "$tool" ]] && ! have "$tool"; then
+    if (( ! SCAN_ONLY )); then
+      section "$name"
+      printf '  %s%s not installed, skipping%s\n' "$C_DIM" "$tool" "$C_RESET"
+    fi
+    log SKIP "category=$logcat reason=tool_not_installed"
+    return 0
   fi
 
   if (( SCAN_ONLY )); then
-    if (( before > 0 )); then
-      printf '  %-36s %s%10s%s\n' "$name" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + before ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-    fi
+    du_safe "$@"
+    scan_row "$name" "$logcat" "$REPLY" "$bound"
     return 0
   fi
 
   section "$name"
   printf '  %s\n' "$desc"
-
-  if [[ "$size_path" != "-" ]]; then
-    printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-    if (( before == 0 )); then
-      printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-      log SKIP "category=$name reason=empty"
-      return 0
-    fi
-  fi
-
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=$name size_bytes=$before"
+  if (( sized )); then
+    du_safe "$@"
+    before=$REPLY
+    offer "$logcat" "$before" "" "$bound" || return 0
+  elif ! confirm "Clean this?"; then
+    log DECLINE "category=$logcat size_bytes=0"
     return 0
   fi
 
-  local rc=0
-  "$cleanup_fn" || rc=$?
-
-  local after=0
-  if [[ "$size_path" != "-" ]]; then
-    after="$(du_safe "$size_path")"
-  fi
-
-  if (( rc != 0 )); then
-    # size_path "-" means nothing was measured: report no freed bytes.
-    report_failed_cleanup "$name" "$rc" $(( before - after ))
-    return 0
-  fi
-
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=$name freed_bytes=$freed"
-}
-
-# multi-path variant of run_category: sum size across several HARDCODED paths,
-# prompt once, rm each, measure. Same size/prompt/measure contract as
-# run_category; mirrors the existing dev_dotcaches/python_extras bodies.
-# Every path must be a literal/hardcoded absolute path (safety rule 1).
-# Usage: run_paths_category <name> <log_cat> <desc> <path>...
-run_paths_category() {
-  local name="$1" logcat="$2" desc="$3"; shift 3
-  local -a paths=("$@")
-  local total=0 p rel
-  for p in "${paths[@]}"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
-
-  if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "$name" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-    fi
-    return 0
-  fi
-
-  section "$name"
-  printf '  %s\n' "$desc"
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=$logcat reason=empty"
-    return 0
-  fi
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=$logcat size_bytes=$total"
-    return 0
-  fi
-  local rc=0
-  for p in "${paths[@]}"; do
-    [[ -e "$p" ]] || continue
-    rel="${p/#$HOME/~}"
-    run_cmd "rm -rf $rel" zsh -c "rm -rf ${(q)p}" || rc=$?
-  done
-  local after=0
-  for p in "${paths[@]}"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  # A failed rm is ERROR (with any partial bytes), never CLEAN.
-  if (( rc != 0 )); then
-    report_failed_cleanup "$logcat" "$rc" "$freed"
-    return 0
-  fi
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=$logcat freed_bytes=$freed"
+  CLEANUP_SKIPPED=0
+  "$cleanup_fn" "$@" || rc=$?
+  (( CLEANUP_SKIPPED )) && return 0
+  du_safe "$@"
+  finish_cleanup "$logcat" "$rc" "$before" "$REPLY" "$bound" "$@"
 }
 
 # ── cleanup functions: package managers ──────────────────
 
 cleanup_npm_cache() {
-  have npm || { log SKIP "category=npm_cache reason=tool_not_installed"; return 0; }
   run_cmd "npm cache clean --force" npm cache clean --force
 }
 
 cleanup_yarn_cache() {
-  have yarn || { log SKIP "category=yarn_cache reason=tool_not_installed"; return 0; }
-  local v major
+  local v
   v="$(yarn --version 2>/dev/null || echo 0)"
-  major="${v%%.*}"
-  if [[ "$major" == "1" ]]; then
+  if [[ "${v%%.*}" == "1" ]]; then
     run_cmd "yarn cache clean" yarn cache clean
   else
     run_cmd "yarn cache clean --all" yarn cache clean --all
@@ -522,23 +636,21 @@ cleanup_pnpm_store() {
       active="$(pnpm store path 2>/dev/null || true)"
     fi
     if [[ "$active" != "$v3" ]]; then
-      local v3_size; v3_size=$(du_safe "$v3")
+      local v3_size
+      du_safe "$v3"
+      v3_size=$REPLY
       if (( v3_size > 0 )); then
         printf '  %spnpm legacy v3 store found (orphaned by pnpm 9+):%s %s\n' \
           "$C_YELLOW" "$C_RESET" "$(human_size "$v3_size")"
         if confirm "  Remove orphaned pnpm v3 store?"; then
           local v3_rc=0
-          run_cmd "rm -rf ~/Library/pnpm/store/v3" zsh -c "rm -rf ${(q)v3}" || v3_rc=$?
+          _delete_paths "$v3" || v3_rc=$?
           if (( v3_rc )); then
             log ERROR "category=pnpm_store action=remove_v3_orphan rc=$v3_rc"
             rc=$v3_rc
-          else
-            # Re-measure: under --dry-run nothing was removed, so freed is 0.
-            local v3_after=0 v3_freed
-            [[ -e "$v3" ]] && v3_after=$(du_safe "$v3")
-            v3_freed=$(( v3_size - v3_after ))
-            (( v3_freed < 0 )) && v3_freed=0
-            log CLEAN "category=pnpm_store action=remove_v3_orphan freed_bytes=$v3_freed"
+          elif (( ! DRY_RUN )); then
+            du_safe "$v3"
+            log CLEAN "category=pnpm_store action=remove_v3_orphan freed_bytes=$(( v3_size - REPLY ))"
           fi
         else
           log DECLINE "category=pnpm_store action=remove_v3_orphan size_bytes=$v3_size"
@@ -556,7 +668,7 @@ cleanup_bun_cache() {
   # so it fails with rc=1 from an arbitrary directory. The cache path is fixed
   # and hardcoded, so remove it directly.
   if [[ -d "$HOME/.bun/install/cache" ]]; then
-    run_cmd "rm -rf ~/.bun/install/cache" zsh -c 'rm -rf "$HOME/.bun/install/cache"'
+    run_cmd "rm -rf ~/.bun/install/cache" zsh -fc 'rm -rf "$HOME/.bun/install/cache"'
   fi
 }
 
@@ -564,13 +676,12 @@ cleanup_deno_cache() {
   if have deno; then
     run_cmd "deno clean" deno clean
   elif [[ -d "$HOME/Library/Caches/deno" ]]; then
-    run_cmd "rm -rf ~/Library/Caches/deno" zsh -c 'rm -rf "$HOME/Library/Caches/deno"'
+    run_cmd "rm -rf ~/Library/Caches/deno" zsh -fc 'rm -rf "$HOME/Library/Caches/deno"'
   fi
 }
 
 cleanup_brew() {
   local rc=0
-  have brew || { log SKIP "category=brew reason=tool_not_installed"; return 0; }
   run_cmd "brew cleanup -s"   brew cleanup -s || rc=$?
   run_cmd "brew autoremove"   brew autoremove || rc=$?
   return $rc
@@ -605,19 +716,24 @@ cleanup_npm_yarn_all_nvm() {
 
 # Wrappers that call run_category with the right sizing path.
 category_npm_cache() {
+  # Only _cacache: "npm cache clean" keeps the rest of ~/.npm (_npx, _logs).
   run_category "npm cache" "npm package download & tarball cache" \
-    "$HOME/.npm" cleanup_npm_cache
+    "$HOME/.npm/_cacache" cleanup_npm_cache npm
 }
 
 category_yarn_cache() {
   local p="$HOME/Library/Caches/Yarn"
-  run_category "yarn cache" "yarn (classic) global cache" "$p" cleanup_yarn_cache
+  run_category "yarn cache" "yarn (classic) global cache" "$p" cleanup_yarn_cache yarn
 }
 
 category_pnpm_store() {
-  local p="$HOME/Library/pnpm/store"
+  local p="$HOME/Library/pnpm/store" tool=pnpm
   [[ -d "$p" ]] || p="$HOME/.pnpm-store"
-  run_category "pnpm store" "pnpm content-addressable store" "$p" cleanup_pnpm_store
+  # The orphaned v3 store can be removed even without pnpm.
+  [[ -d "$HOME/Library/pnpm/store/v3" ]] && tool=""
+  # Upper bound: "store prune" keeps every package that a project still uses.
+  run_category "pnpm store" "pnpm content-addressable store; only packages no project uses are removed" \
+    "$p" cleanup_pnpm_store "$tool" upper
 }
 
 category_bun_cache() {
@@ -631,9 +747,25 @@ category_deno_cache() {
 }
 
 category_brew() {
-  local p
-  if have brew; then p="$(brew --cache 2>/dev/null || echo /tmp/does-not-exist)"; else p="-"; fi
-  run_category "Homebrew" "old versions, downloads, autoremove unused" "$p" cleanup_brew
+  local p="-" out="" bytes=0
+  if have brew; then
+    p="$(brew --cache 2>/dev/null)" || p="-"
+    if (( SCAN_ONLY )); then
+      # The cache also holds downloads that "brew cleanup" keeps, so ask brew. The
+      # answer takes seconds: fine next to the other scans, too slow for a prompt.
+      if out="$(HOMEBREW_NO_AUTO_UPDATE=1 brew cleanup -s -n 2>/dev/null)"; then
+        if [[ "$out" =~ 'free approximately ([0-9.]+) ?([KMGT]?)B' ]]; then
+          case "${match[2]}" in
+            K) bytes=1024 ;; M) bytes=1048576 ;; G) bytes=1073741824 ;; T) bytes=1099511627776 ;; *) bytes=1 ;;
+          esac
+          printf -v bytes '%.0f' $(( match[1] * bytes ))
+        fi
+        scan_row "Homebrew" "Homebrew" "$bytes"
+        return 0
+      fi
+    fi
+  fi
+  run_category "Homebrew" "old versions, downloads, autoremove unused" "${p:--}" cleanup_brew brew upper
 }
 
 category_npm_yarn_all_nvm() {
@@ -660,29 +792,20 @@ category_npm_yarn_all_nvm() {
   printf '  Found %d nvm Node version(s); invokes each bundled npm/yarn.\n' "$count"
   printf '  Catches per-version .npmrc cache overrides the default categories miss.\n'
 
-  # Shared default cache paths — sized to report freed bytes. Per-version
-  # custom caches still get `cache clean`'d but are not summed here.
-  local npm_path="$HOME/.npm" yarn_path="$HOME/Library/Caches/Yarn"
-  local before=0
-  [[ -d "$npm_path" ]]  && before=$(( before + $(du_safe "$npm_path") ))
-  [[ -d "$yarn_path" ]] && before=$(( before + $(du_safe "$yarn_path") ))
+  # Shared default cache paths, sized to report freed bytes. Custom caches still
+  # get "cache clean", but are not summed here.
+  local before rc=0
+  local -a shared=("$HOME/.npm/_cacache" "$HOME/Library/Caches/Yarn")
+  du_safe "${shared[@]}"
+  before=$REPLY
   printf '  Size (shared caches): %s%s%s\n' "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-
   if ! confirm "Clean across all $count nvm version(s)?"; then
     log DECLINE "category=npm_yarn_all_nvm size_bytes=$before"
     return 0
   fi
-  cleanup_npm_yarn_all_nvm || { log ERROR "category=npm_yarn_all_nvm rc=$?"; return 0; }
-
-  local after=0
-  [[ -d "$npm_path" ]]  && after=$(( after + $(du_safe "$npm_path") ))
-  [[ -d "$yarn_path" ]] && after=$(( after + $(du_safe "$yarn_path") ))
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ swept %d version(s), freed %s%s\n' "$C_GREEN" "$count" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=npm_yarn_all_nvm freed_bytes=$freed versions=$count"
+  cleanup_npm_yarn_all_nvm || rc=$?
+  du_safe "${shared[@]}"
+  finish_cleanup "npm_yarn_all_nvm versions=$count" "$rc" "$before" "$REPLY" "" "${shared[@]}"
 }
 
 cleanup_npm_yarn_all_brew() {
@@ -736,51 +859,41 @@ category_npm_yarn_all_brew() {
   printf '  Found %d brew Node formula(s); invokes each bundled npm/yarn.\n' "$count"
   printf '  Catches per-formula .npmrc cache overrides the default categories miss.\n'
 
-  # Shared default cache paths — sized to report freed bytes. Per-formula
-  # custom caches still get `cache clean`'d but are not summed here.
-  local npm_path="$HOME/.npm" yarn_path="$HOME/Library/Caches/Yarn"
-  local before=0
-  [[ -d "$npm_path" ]]  && before=$(( before + $(du_safe "$npm_path") ))
-  [[ -d "$yarn_path" ]] && before=$(( before + $(du_safe "$yarn_path") ))
+  # Shared default cache paths, sized to report freed bytes. Custom caches still
+  # get "cache clean", but are not summed here.
+  local before rc=0
+  local -a shared=("$HOME/.npm/_cacache" "$HOME/Library/Caches/Yarn")
+  du_safe "${shared[@]}"
+  before=$REPLY
   printf '  Size (shared caches): %s%s%s\n' "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-
   if ! confirm "Clean across all $count brew Node formula(s)?"; then
     log DECLINE "category=npm_yarn_all_brew size_bytes=$before"
     return 0
   fi
-  cleanup_npm_yarn_all_brew || { log ERROR "category=npm_yarn_all_brew rc=$?"; return 0; }
-
-  local after=0
-  [[ -d "$npm_path" ]]  && after=$(( after + $(du_safe "$npm_path") ))
-  [[ -d "$yarn_path" ]] && after=$(( after + $(du_safe "$yarn_path") ))
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ swept %d formula(s), freed %s%s\n' "$C_GREEN" "$count" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=npm_yarn_all_brew freed_bytes=$freed formulas=$count"
+  cleanup_npm_yarn_all_brew || rc=$?
+  du_safe "${shared[@]}"
+  finish_cleanup "npm_yarn_all_brew formulas=$count" "$rc" "$before" "$REPLY" "" "${shared[@]}"
 }
 
 # ── cleanup functions: Xcode & iOS ───────────────────────
 
 cleanup_xcode_derived() {
   run_cmd "rm -rf ~/Library/Developer/Xcode/DerivedData/*" \
-    zsh -c 'rm -rf "$HOME/Library/Developer/Xcode/DerivedData/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/Developer/Xcode/DerivedData/"*(DN)'
 }
 
 cleanup_xcode_archives() {
   run_cmd "rm -rf ~/Library/Developer/Xcode/Archives/*" \
-    zsh -c 'rm -rf "$HOME/Library/Developer/Xcode/Archives/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/Developer/Xcode/Archives/"*(DN)'
 }
 
 cleanup_ios_sim() {
-  have xcrun || { log SKIP "category=ios_sim reason=tool_not_installed"; return 0; }
   run_cmd "xcrun simctl delete unavailable" xcrun simctl delete unavailable
 }
 
 cleanup_cocoapods() {
   run_cmd "rm -rf ~/Library/Caches/CocoaPods" \
-    zsh -c 'rm -rf "$HOME/Library/Caches/CocoaPods"'
+    zsh -fc 'rm -rf "$HOME/Library/Caches/CocoaPods"'
 }
 
 category_xcode_derived() {
@@ -792,32 +905,18 @@ category_xcode_derived() {
 category_xcode_archives() {
   local name="Xcode Archives"
   local p="$HOME/Library/Developer/Xcode/Archives"
-  local before
-  before="$(du_safe "$p")"
+  local before rc=0
+  du_safe "$p"
+  before=$REPLY
   if (( SCAN_ONLY )); then
-    if (( before > 0 )); then
-      printf '  %-36s %s%10s%s\n' "$name" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + before ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=xcode_archives bytes=$before"
-    fi
+    scan_row "$name" xcode_archives "$before"
     return 0
   fi
 
   section "$name"
   printf '  %sWARNING: archives are your App Store submission records.%s\n' "$C_RED" "$C_RESET"
   printf '  Location: %s\n' "$p"
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-  if (( before == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=xcode_archives reason=empty"
-    return 0
-  fi
-
-  if ! confirm "Delete Xcode Archives?"; then
-    log DECLINE "category=xcode_archives size_bytes=$before"
-    return 0
-  fi
+  offer xcode_archives "$before" "Delete Xcode Archives?" || return 0
 
   # Second prompt: require the literal string DELETE even under --yes.
   printf '  %sType DELETE (all caps) to confirm:%s ' "$C_RED" "$C_RESET"
@@ -829,25 +928,15 @@ category_xcode_archives() {
     return 0
   fi
 
-  cleanup_xcode_archives || {
-    log ERROR "category=xcode_archives rc=$?"
-    return 0
-  }
-
-  local after freed
-  after="$(du_safe "$p")"
-  freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=xcode_archives freed_bytes=$freed"
+  cleanup_xcode_archives || rc=$?
+  du_safe "$p"
+  finish_cleanup xcode_archives "$rc" "$before" "$REPLY"
 }
 
 category_ios_sim() {
   # No meaningful size metric here — xcrun decides what to delete.
   run_category "iOS Simulators" "unavailable simulator devices (runtimes you uninstalled)" \
-    "-" cleanup_ios_sim
+    "-" cleanup_ios_sim xcrun
 }
 
 category_cocoapods() {
@@ -866,12 +955,12 @@ cleanup_gradle() {
     run_cmd "gradle --stop" gradle --stop || true
   else
     run_cmd "pkill -f GradleDaemon|KotlinCompileDaemon (best-effort)" \
-      zsh -c 'pkill -f "GradleDaemon|KotlinCompileDaemon" 2>/dev/null; true'
+      zsh -fc 'pkill -f "GradleDaemon|KotlinCompileDaemon" 2>/dev/null; true'
   fi
 
   local rc=0
   run_cmd "rm -rf ~/.gradle/caches" \
-    zsh -c 'rm -rf "$HOME/.gradle/caches"' || rc=$?
+    zsh -fc 'rm -rf "$HOME/.gradle/caches"' || rc=$?
 
   if (( rc != 0 )); then
     printf '  %sWARNING:%s Gradle cache partially deleted — an IDE or daemon held file locks.\n' "$C_RED" "$C_RESET"
@@ -884,7 +973,7 @@ cleanup_gradle() {
 
 cleanup_android_build() {
   run_cmd "rm -rf ~/.android/build-cache" \
-    zsh -c 'rm -rf "$HOME/.android/build-cache"'
+    zsh -fc 'rm -rf "$HOME/.android/build-cache"'
 }
 
 cleanup_expo_metro() {
@@ -892,15 +981,14 @@ cleanup_expo_metro() {
   # Safer: wipe the cache subdir only, not the whole ~/.expo.
   local rc=0
   run_cmd "rm -rf ~/.expo/cache" \
-    zsh -c 'rm -rf "$HOME/.expo/cache"' || rc=$?
-  run_cmd "rm -rf /tmp/metro-*"      zsh -c 'rm -rf /tmp/metro-*(N)' || rc=$?
-  run_cmd "rm -rf /tmp/haste-map-*"  zsh -c 'rm -rf /tmp/haste-map-*(N)' || rc=$?
-  run_cmd "rm -rf /tmp/react-*"      zsh -c 'rm -rf /tmp/react-*(N)' || rc=$?
+    zsh -fc 'rm -rf "$HOME/.expo/cache"' || rc=$?
+  run_cmd "rm -rf /tmp/metro-*"      zsh -fc 'rm -rf /tmp/metro-*(N)' || rc=$?
+  run_cmd "rm -rf /tmp/haste-map-*"  zsh -fc 'rm -rf /tmp/haste-map-*(N)' || rc=$?
+  run_cmd "rm -rf /tmp/react-*"      zsh -fc 'rm -rf /tmp/react-*(N)' || rc=$?
   return $rc
 }
 
 cleanup_pip_cache() {
-  have pip3 || have pip || { log SKIP "category=pip_cache reason=tool_not_installed"; return 0; }
   if have pip3; then
     run_cmd "pip3 cache purge" pip3 cache purge
   else
@@ -910,7 +998,7 @@ cleanup_pip_cache() {
 
 cleanup_trash() {
   run_cmd "rm -rf ~/.Trash/*" \
-    zsh -c 'rm -rf "$HOME/.Trash/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/.Trash/"*(DN)'
 }
 
 category_gradle() {
@@ -924,64 +1012,66 @@ category_android_build() {
 }
 
 category_expo_metro() {
-  local total=0 p
-  for p in "$HOME/.expo/cache" /tmp/metro-* /tmp/haste-map-* /tmp/react-*; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
+  local before rc=0
+  local -a targets=("$HOME/.expo/cache" /tmp/metro-* /tmp/haste-map-* /tmp/react-*)
+  du_safe "${targets[@]}"
+  before=$REPLY
   if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Expo / Metro" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=expo_metro bytes=$total"
-    fi
+    scan_row "Expo / Metro" expo_metro "$before"
     return 0
   fi
   section "Expo / Metro"
   printf '  ~/.expo/cache, /tmp/metro-*, /tmp/haste-map-*, /tmp/react-*\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=expo_metro reason=empty"
-    return 0
+  offer expo_metro "$before" || return 0
+  cleanup_expo_metro || rc=$?
+  du_safe "${targets[@]}"
+  finish_cleanup expo_metro "$rc" "$before" "$REPLY"
+}
+
+uv_cache_dir() {
+  local dir=""
+  if [[ -n "${UV_CACHE_DIR:-}" ]]; then
+    dir="$UV_CACHE_DIR"
+  elif have uv; then
+    dir="$(uv cache dir 2>/dev/null || true)"
   fi
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=expo_metro size_bytes=$total"
-    return 0
-  fi
-  cleanup_expo_metro || { log ERROR "category=expo_metro rc=$?"; return 0; }
-  local after=0
-  for p in "$HOME/.expo/cache" /tmp/metro-* /tmp/haste-map-* /tmp/react-*; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=expo_metro freed_bytes=$freed"
+  echo "${dir:-$HOME/.cache/uv}"
 }
 
 cleanup_uv_cache() {
+  local cache_dir
+  cache_dir="$(uv_cache_dir)"
+  if is_file_locked "$cache_dir/.lock"; then
+    printf '  %suv cache is currently in use by another uv process, skipping%s\n' "$C_YELLOW" "$C_RESET"
+    log SKIP "category=uv reason=cache_in_use"
+    CLEANUP_SKIPPED=1
+    return 0
+  fi
   if have uv; then
     run_cmd "uv cache clean" uv cache clean
   elif [[ -d "$HOME/.cache/uv" ]]; then
-    run_cmd "rm -rf ~/.cache/uv" zsh -c 'rm -rf "$HOME/.cache/uv"'
+    run_cmd "rm -rf ~/.cache/uv" zsh -fc 'rm -rf "$HOME/.cache/uv"'
   fi
 }
 
 category_uv_cache() {
+  local cache_dir
+  cache_dir="$(uv_cache_dir)"
+  if (( ! SCAN_ONLY )) && is_file_locked "$cache_dir/.lock"; then
+    section "uv cache"
+    printf '  %suv cache is currently in use by another uv process, skipping%s\n' "$C_YELLOW" "$C_RESET"
+    log SKIP "category=uv reason=cache_in_use"
+    return 0
+  fi
   run_category "uv cache" "uv Python package, wheel, and environment cache" \
-    "$HOME/.cache/uv" cleanup_uv_cache
+    "$cache_dir" cleanup_uv_cache
 }
 
 category_pip_cache() {
-  local p=""
-  if have pip3; then p="$(pip3 cache dir 2>/dev/null || true)"
-  elif have pip; then p="$(pip cache dir 2>/dev/null || true)"
-  fi
-  [[ -z "$p" ]] && p="-"
-  run_category "pip cache" "$(have pip3 && echo pip3 || echo pip) cache" "$p" cleanup_pip_cache
+  local pip=pip3 p=""
+  have pip3 || ! have pip || pip=pip
+  have "$pip" && p="$("$pip" cache dir 2>/dev/null || true)"
+  run_category "pip cache" "$pip cache" "${p:--}" cleanup_pip_cache "$pip"
 }
 
 category_trash() {
@@ -990,14 +1080,21 @@ category_trash() {
 
 # ── cleanup functions: app caches, temp, dev dotcaches ───
 
-# category_app_caches — iterates ~/Library/Caches immediate children,
-# applies literal-name denylist + prefix-pattern denylist, and special-cases
-# Google/ with an Android Studio running-process check.
-# This is the single allowed exception to the "no dynamic rm -rf" rule:
+# category_app_caches — deletes immediate children of ~/Library/Caches, except the
+# names on the denylist and anything in Google/ other than AndroidStudio* and Chrome.
+# One of the four allowed exceptions to the "no dynamic rm -rf" rule (AGENTS.md):
 #   - Parent is hardcoded ($HOME/Library/Caches)
 #   - Iteration is over immediate children only (no ** recursion)
 #   - Every candidate is checked against a hardcoded denylist first
 #   - The deletion target is the matched child's resolved absolute path
+_android_studio_runs() {
+  # _android_studio_runs <path>... — true (and reported) if its caches must stay
+  (( $# )) && pgrep -f "$(app_pattern "Android Studio")" >/dev/null 2>&1 || return 1
+  (( SCAN_ONLY )) && return 0
+  printf '  %sAndroid Studio is running, keeping its caches. Close it to clear them.%s\n' "$C_YELLOW" "$C_RESET"
+  log SKIP "category=app_caches reason=android_studio_running entry=Google/AndroidStudio*"
+}
+
 category_app_caches() {
   local CACHES_DIR="$HOME/Library/Caches"
 
@@ -1051,229 +1148,157 @@ category_app_caches() {
     Mozilla.sccache     # category_sccache
   )
 
-  # Returns 0 (denied) if the child name matches a literal deny entry or a
-  # prefix pattern; returns 1 (allowed) otherwise.
-  # Special sentinel "Google" is NOT in this list — handled separately below.
-  _app_caches_is_denied() {
-    local name="$1"
-    # Literal match
-    local d
-    for d in "${DENY_NAMES[@]}"; do
-      [[ "$name" == "$d" ]] && return 0
+  # What may be deleted is decided once, here: the size shown, the deletion and the
+  # measurement afterwards all use the same list. Only folders count: top-level
+  # files in ~/Library/Caches (profile pictures, INSTALLATION marker, etc.) are user
+  # content or app state.
+  local child name before rc=0
+  local -a targets=() denied=() studio=()
+  for child in "$CACHES_DIR"/*(N/); do
+    name="${child:t}"
+    if [[ "$name" == Google ]]; then
+      studio=("$child"/AndroidStudio*(N))
+      # Browser HTTP cache, no IDE-lock concern.
+      [[ -e "$child/Chrome" ]] && targets+=("$child/Chrome")
+    elif (( ${DENY_NAMES[(Ie)$name]} )) || [[ "$name" == com.apple.* || "$name" == *.ShipIt ]]; then
+      denied+=("$name")
+    elif (( SCAN_ONLY )) && [[ "$name" == lima ]] && have limactl && is_category_enabled containers containers; then
+      :   # --scan: the containers category already counts it
+    else
+      targets+=("$child")
+    fi
+  done
+
+  if (( ! SCAN_ONLY )); then
+    section "macOS app caches"
+    printf '  ~/Library/Caches — immediate children (denylist-filtered)\n'
+  fi
+  _android_studio_runs "${studio[@]}" && studio=()
+  du_safe "${targets[@]}" "${studio[@]}"
+  before=$REPLY
+  if (( SCAN_ONLY )); then
+    scan_row "macOS app caches" app_caches "$before"
+    return 0
+  fi
+  offer app_caches "$before" || return 0
+
+  for name in "${denied[@]}"; do
+    log SKIP "category=app_caches reason=denylist entry=${(V)name}"
+  done
+  # Android Studio may have started while the prompt was waiting.
+  if _android_studio_runs "${studio[@]}"; then
+    studio=()
+    du_safe "${targets[@]}"
+    before=$REPLY
+  fi
+  targets+=("${studio[@]}")
+  _delete_paths "${targets[@]}" || rc=$?
+  du_safe "${targets[@]}"
+  finish_cleanup app_caches "$rc" "$before" "$REPLY" "" "${targets[@]}"
+}
+
+# _temp_targets <parent> — put into "reply" the entries of a temp folder that may be
+# deleted: owned by the user and older than 7 days. Sizing and deletion share this
+# filter, so the size shown is what gets deleted. An old folder is kept if anything
+# in it is newer (a virtualenv in use), is a socket or a pipe (programs talk through
+# it), or cannot be deleted (locked, marked undeletable by macOS, a read-only folder,
+# another user's folder).
+_temp_targets() {
+  local parent="$1" me
+  local -a old=()
+  me="$(id -un)"
+  reply=()
+  old=("${(@0)$(find "$parent" -mindepth 1 -maxdepth 1 -user "$me" -mtime +7 -print0 2>/dev/null)}")
+  # expo_metro has its own prompt for its caches in /tmp.
+  old=("${(@)old:#(|/private/tmp/(metro|haste-map|react)-*)}")
+  # There can be thousands of entries: one find checks 500 of them at a time.
+  while (( ${#old} )); do
+    _temp_filter "$parent" "$me" "${(@)old[1,500]}"
+    old=("${(@)old[501,-1]}")
+  done
+}
+
+_temp_filter() {
+  # _temp_filter <parent> <user> <entry>... — add the entries nobody needs to "reply"
+  local parent="$1" me="$2" out hit entry; shift 2
+  local -a busy=()
+  local -i half=$(( $# / 2 ))
+  if out="$(_temp_busy "$me" "$@")"; then
+    for hit in "${(@0)out}"; do
+      [[ -n "$hit" ]] || continue
+      entry="${hit#$parent/}"
+      busy+=("$parent/${entry%%/*}")
     done
-    # Prefix patterns: com.apple.* and *.ShipIt
-    [[ "$name" == com.apple.* ]] && return 0
-    [[ "$name" == *.ShipIt    ]] && return 0
-    return 1
-  }
-
-  # ── size: sum du_safe across allowed children (post-denylist) ──────────
-  # Glob qualifier (N/) restricts matches to directories only. Top-level files
-  # in ~/Library/Caches (profile pictures, INSTALLATION marker, etc.) are user
-  # content / app state, not caches — caches are always directories by Apple
-  # convention.
-  local total=0
-  local child name
-  for child in "$CACHES_DIR"/*(N/); do
-    name="${child:t}"
-    # Google/ is special-cased: always count its safe subfolders toward size
-    if [[ "$name" == "Google" ]]; then
-      local gsub
-      for gsub in "$child"/AndroidStudio*(N) "$child/Chrome"; do
-        [[ -e "$gsub" ]] && total=$(( total + $(du_safe "$gsub") ))
-      done
-      continue
-    fi
-    _app_caches_is_denied "$name" && continue
-    total=$(( total + $(du_safe "$child") ))
-  done
-
-  if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "macOS app caches" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=app_caches bytes=$total"
-    fi
-    return 0
+    reply+=("${(@)@:|busy}")
+  elif (( half )); then
+    # Something could not be read: halve the list until only that entry is left.
+    _temp_filter "$parent" "$me" "${(@)@[1,half]}"
+    _temp_filter "$parent" "$me" "${(@)@[half+1,-1]}"
   fi
-
-  section "macOS app caches"
-  printf '  ~/Library/Caches — immediate children (denylist-filtered)\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=app_caches reason=empty"
-    return 0
-  fi
-
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=app_caches size_bytes=$total"
-    return 0
-  fi
-
-  # ── cleanup ────────────────────────────────────────────────────────────
-  local before="$total" rc=0
-  for child in "$CACHES_DIR"/*(N/); do
-    name="${child:t}"
-
-    # Special case: Google/ — sub-iterate with Android Studio check
-    if [[ "$name" == "Google" ]]; then
-      # Check if Android Studio is running
-      if pgrep -f '^/Applications/Android Studio.app/Contents/MacOS/' >/dev/null 2>&1; then
-        printf '  %sWARNING:%s Android Studio is running. Close it before clearing its caches; skipping Google/AndroidStudio*/\n' \
-          "$C_YELLOW" "$C_RESET"
-        log SKIP "category=app_caches reason=android_studio_running entry=Google/AndroidStudio*"
-      else
-        # Delete each AndroidStudio* child
-        local as_sub
-        for as_sub in "$child"/AndroidStudio*(N); do
-          [[ -e "$as_sub" ]] || continue
-          local as_name="${as_sub:t}"
-          run_cmd "rm -rf ~/Library/Caches/Google/$as_name" \
-            zsh -c "rm -rf ${(q)as_sub}" || rc=$?
-        done
-      fi
-      # Always attempt Google/Chrome (browser HTTP cache, no IDE-lock concern)
-      if [[ -e "$child/Chrome" ]]; then
-        run_cmd "rm -rf ~/Library/Caches/Google/Chrome" \
-          zsh -c "rm -rf ${(q)child}/Chrome" || rc=$?
-      fi
-      # Any other Google/ child defaults to DENY — do nothing
-      continue
-    fi
-
-    if _app_caches_is_denied "$name"; then
-      log SKIP "category=app_caches reason=denylist entry=$name"
-      continue
-    fi
-
-    run_cmd "rm -rf ~/Library/Caches/$name" \
-      zsh -c "rm -rf ${(q)child}" || rc=$?
-  done
-
-  # ── measure freed ─────────────────────────────────────────────────────
-  local after=0
-  for child in "$CACHES_DIR"/*(N/); do
-    name="${child:t}"
-    if [[ "$name" == "Google" ]]; then
-      local gsub2
-      for gsub2 in "$child"/AndroidStudio*(N) "$child/Chrome"; do
-        [[ -e "$gsub2" ]] && after=$(( after + $(du_safe "$gsub2") ))
-      done
-      continue
-    fi
-    _app_caches_is_denied "$name" && continue
-    after=$(( after + $(du_safe "$child") ))
-  done
-
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  if (( rc != 0 )); then
-    report_failed_cleanup app_caches "$rc" "$freed"
-    return 0
-  fi
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=app_caches freed_bytes=$freed"
+}
+# _temp_busy <user> <entry>... — print the files that make an entry stay, NUL-separated
+_temp_busy() {
+  local me="$1"; shift
+  /usr/bin/find "$@" \( -type d \( ! -user "$me" -o ! -perm -700 \) -prune -print0 \) \
+    -o \( \( -type s -o -type p -o ! -mtime +7 -o -flags +uchg,schg,uappnd,sappnd,sunlnk \) -print0 \) 2>/dev/null
 }
 
-cleanup_temp_parent() {
-  # cleanup_temp_parent <parent-dir>
-  # Deletes user-owned entries older than 7 days via find; never removes parent.
-  local parent="$1"
-  local me
-  me="$(id -un)"
-  run_cmd "find $parent -mindepth 1 -maxdepth 1 -user $me -mtime +7 -exec rm -rf {} +" \
-    zsh -c "find ${(q)parent} -mindepth 1 -maxdepth 1 -user ${(q)me} -mtime +7 -exec rm -rf {} +"
+_temp_delete() {
+  # _temp_delete <parent> — delete what _temp_targets finds right now
+  local rc=0
+  local -a reply=()
+  _temp_targets "$1"
+  while (( ${#reply} )); do
+    /bin/rm -rf -- "${(@)reply[1,500]}" || rc=$?
+    reply=("${(@)reply[501,-1]}")
+  done
+  return $rc
 }
-
-_temp_size_parent() {
-  # echo bytes of user-owned entries older than 7 days in parent dir
-  local parent="$1"
-  [[ -d "$parent" ]] || { echo 0; return; }
-  local me
-  me="$(id -un)"
-  local kb=""
-  kb="$( (find "$parent" -mindepth 1 -maxdepth 1 -user "$me" -mtime +7 -print0 2>/dev/null \
-        | xargs -0 /usr/bin/du -sk 2>/dev/null || true) \
-        | /usr/bin/awk '{s+=$1} END{print s+0}')"
-  echo "$(( ${kb:-0} * 1024 ))"
+_temp_size() {
+  # _temp_size <parent>... — set REPLY to the bytes that _temp_delete would free
+  local parent
+  local -i bytes=0
+  local -a reply=()
+  for parent in "$@"; do
+    _temp_targets "$parent"
+    while (( ${#reply} )); do
+      du_safe "${(@)reply[1,500]}"
+      bytes+=$REPLY
+      reply=("${(@)reply[501,-1]}")
+    done
+  done
+  REPLY=$bytes
 }
-
 category_temp() {
-  local tmp_dir="/tmp"
-  local user_tmp="${TMPDIR:-}"
-  user_tmp="${user_tmp%/}"
-  # Resolve /tmp -> /private/tmp on macOS for consistent comparison.
-  # readlink returns a relative path ("private/tmp") on macOS, so prepend / if needed.
-  if [[ -L "$tmp_dir" ]]; then
-    local resolved
-    resolved="$(readlink "$tmp_dir")"
-    [[ "$resolved" != /* ]] && resolved="/$resolved"
-    tmp_dir="$resolved"
+  # Symlinks resolved: /tmp is /private/tmp on macOS.
+  local tmp_dir="/tmp" user_tmp="${TMPDIR:-}" parent before rc=0
+  tmp_dir="${tmp_dir:A}"
+  local -a parents=("$tmp_dir")
+  if [[ -n "$user_tmp" ]]; then
+    user_tmp="${user_tmp:A}"
+    case "$user_tmp" in
+      "$tmp_dir") ;;
+      /private/var/folders/*|"$tmp_dir"/*) parents+=("$user_tmp") ;;
+      *) log SKIP "category=temp reason=unexpected_tmpdir entry=${(V)user_tmp}" ;;
+    esac
   fi
 
-  # Size: sum >7-day user-owned entries across both parents
-  local total=0 sz
-  sz="$(_temp_size_parent "$tmp_dir")"
-  total=$(( total + sz ))
-  if [[ -n "$user_tmp" && "$user_tmp" != "$tmp_dir" ]]; then
-    sz="$(_temp_size_parent "$user_tmp")"
-    total=$(( total + sz ))
-  fi
-
+  _temp_size "${parents[@]}"
+  before=$REPLY
   if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Temp directories" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=temp bytes=$total"
-    fi
+    scan_row "Temp directories" temp "$before"
     return 0
   fi
 
   section "Temp directories"
-  printf '  /tmp and $TMPDIR — user-owned entries older than 7 days\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=temp reason=empty"
-    return 0
-  fi
-
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=temp size_bytes=$total"
-    return 0
-  fi
-
-  local rc=0
-  cleanup_temp_parent "$tmp_dir" || rc=$?
-  if [[ -n "$user_tmp" && "$user_tmp" != "$tmp_dir" ]]; then
-    cleanup_temp_parent "$user_tmp" || rc=$?
-  fi
-
-  if (( rc != 0 )); then
-    printf '  %sERROR%s cleanup returned rc=%d (continuing)\n' "$C_RED" "$C_RESET" "$rc"
-    log ERROR "category=temp rc=$rc"
-    return 0
-  fi
-
-  local after=0
-  sz="$(_temp_size_parent "$tmp_dir")"
-  after=$(( after + sz ))
-  if [[ -n "$user_tmp" && "$user_tmp" != "$tmp_dir" ]]; then
-    sz="$(_temp_size_parent "$user_tmp")"
-    after=$(( after + sz ))
-  fi
-
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=temp freed_bytes=$freed"
+  printf '  /tmp and $TMPDIR — your entries older than 7 days; locked ones and ones in use are kept\n'
+  offer temp "$before" || return 0
+  for parent in "${parents[@]}"; do
+    run_cmd "find $parent (user-owned, older than 7 days, not locked or in use) -exec rm -rf {} +" \
+      _temp_delete "$parent" || rc=$?
+  done
+  if (( DRY_RUN )); then REPLY=0; else _temp_size "${parents[@]}"; fi
+  finish_cleanup temp "$rc" "$before" "$REPLY"
 }
 
 category_dev_dotcaches() {
@@ -1316,63 +1341,29 @@ category_dev_dotcaches() {
     "$HOME/.cache/zig"
   )
 
-  # Size: sum du_safe across all extant entries
-  local total=0 p
-  for p in "${DEV_DOTCACHE_PATHS[@]}"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
-
+  local total p rel rc=0
+  du_safe "${DEV_DOTCACHE_PATHS[@]}"
+  total=$REPLY
   if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Dev dotfolder caches" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=dev_dotcaches bytes=$total"
-    fi
+    scan_row "Dev dotfolder caches" dev_dotcaches "$total"
     return 0
   fi
 
   section "Dev dotfolder caches"
   printf '  Hardcoded cache subpaths under ~/ (m2, pub, nuget, sbt, terraform, zig, etc.)\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=dev_dotcaches reason=empty"
-    return 0
-  fi
+  offer dev_dotcaches "$total" || return 0
 
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=dev_dotcaches size_bytes=$total"
-    return 0
-  fi
-
-  local before="$total" rc=0
   for p in "${DEV_DOTCACHE_PATHS[@]}"; do
+    rel="${p/#$HOME/~}"
     if [[ ! -e "$p" ]]; then
-      # Strip $HOME prefix for a readable relative path in the log
-      local rel="${p#$HOME/}"
-      log SKIP "category=dev_dotcaches reason=missing entry=~/$rel"
+      log SKIP "category=dev_dotcaches reason=missing entry=$rel"
       continue
     fi
-    local rel="${p#$HOME/}"
-    run_cmd "rm -rf ~/$rel" zsh -c "rm -rf ${(q)p}" || rc=$?
+    run_cmd "rm -rf $rel" /bin/rm -rf -- "$p" || rc=$?
   done
 
-  local after=0
-  for p in "${DEV_DOTCACHE_PATHS[@]}"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  if (( rc != 0 )); then
-    report_failed_cleanup dev_dotcaches "$rc" "$freed"
-    return 0
-  fi
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=dev_dotcaches freed_bytes=$freed"
+  du_safe "${DEV_DOTCACHE_PATHS[@]}"
+  finish_cleanup dev_dotcaches "$rc" "$total" "$REPLY"
 }
 
 # ── cleanup functions: System Data categories ───────────
@@ -1388,18 +1379,14 @@ category_dev_dotcaches() {
 # ── Xcode-family additions ──
 
 cleanup_coresimulator_caches() {
-  have xcrun && run_cmd "xcrun simctl shutdown all (best-effort)" \
-    xcrun simctl shutdown all || true
+  if have xcrun; then
+    run_cmd "xcrun simctl shutdown all (best-effort)" xcrun simctl shutdown all || true
+  fi
   run_cmd "rm -rf ~/Library/Developer/CoreSimulator/Caches/*" \
-    zsh -c 'rm -rf "$HOME/Library/Developer/CoreSimulator/Caches/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/Developer/CoreSimulator/Caches/"*(DN)'
 }
 category_coresimulator_caches() {
-  if (( ! SCAN_ONLY )) && pgrep -x Simulator >/dev/null 2>&1; then
-    section "CoreSimulator caches"
-    printf '  %sSimulator.app is running. Close it and re-run.%s\n' "$C_YELLOW" "$C_RESET"
-    log SKIP "category=coresimulator_caches reason=app_running app=Simulator"
-    return 0
-  fi
+  skip_if_running "CoreSimulator caches" coresimulator_caches Simulator -x Simulator && return 0
   run_category "CoreSimulator caches" \
     "iOS Simulator dyld closures, regenerated on next sim boot" \
     "$HOME/Library/Developer/CoreSimulator/Caches" cleanup_coresimulator_caches
@@ -1407,15 +1394,10 @@ category_coresimulator_caches() {
 
 cleanup_coresimulator_logs() {
   run_cmd "rm -rf ~/Library/Logs/CoreSimulator/*" \
-    zsh -c 'rm -rf "$HOME/Library/Logs/CoreSimulator/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/Logs/CoreSimulator/"*(DN)'
 }
 category_coresimulator_logs() {
-  if (( ! SCAN_ONLY )) && pgrep -x Simulator >/dev/null 2>&1; then
-    section "CoreSimulator logs"
-    printf '  %sSimulator.app is running. Close it and re-run.%s\n' "$C_YELLOW" "$C_RESET"
-    log SKIP "category=coresimulator_logs reason=app_running app=Simulator"
-    return 0
-  fi
+  skip_if_running "CoreSimulator logs" coresimulator_logs Simulator -x Simulator && return 0
   run_category "CoreSimulator logs" \
     "iOS Simulator runtime and crash logs (~/Library/Logs/CoreSimulator)" \
     "$HOME/Library/Logs/CoreSimulator" cleanup_coresimulator_logs
@@ -1424,67 +1406,27 @@ category_coresimulator_logs() {
 cleanup_xctest_xcpg_devices() {
   local rc=0
   run_cmd "rm -rf ~/Library/Developer/XCTestDevices/*" \
-    zsh -c 'rm -rf "$HOME/Library/Developer/XCTestDevices/"*(DN)' || rc=$?
+    zsh -fc 'rm -rf "$HOME/Library/Developer/XCTestDevices/"*(DN)' || rc=$?
   run_cmd "rm -rf ~/Library/Developer/XCPGDevices/*" \
-    zsh -c 'rm -rf "$HOME/Library/Developer/XCPGDevices/"*(DN)' || rc=$?
+    zsh -fc 'rm -rf "$HOME/Library/Developer/XCPGDevices/"*(DN)' || rc=$?
   return $rc
 }
 category_xctest_xcpg_devices() {
-  local total=0 p
-  for p in "$HOME/Library/Developer/XCTestDevices" "$HOME/Library/Developer/XCPGDevices"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
-  if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Xcode test/playground devices" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=xctest_xcpg_devices bytes=$total"
-    fi
-    return 0
-  fi
-  if pgrep -x Xcode >/dev/null 2>&1; then
-    section "Xcode test/playground devices"
-    printf '  %sXcode is running. Close it and re-run.%s\n' "$C_YELLOW" "$C_RESET"
-    log SKIP "category=xctest_xcpg_devices reason=app_running app=Xcode"
-    return 0
-  fi
-  section "Xcode test/playground devices"
-  printf '  ~/Library/Developer/{XCTestDevices,XCPGDevices} — recreated on next test/preview run\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=xctest_xcpg_devices reason=empty"
-    return 0
-  fi
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=xctest_xcpg_devices size_bytes=$total"
-    return 0
-  fi
-  cleanup_xctest_xcpg_devices || { log ERROR "category=xctest_xcpg_devices rc=$?"; return 0; }
-  local after=0
-  for p in "$HOME/Library/Developer/XCTestDevices" "$HOME/Library/Developer/XCPGDevices"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=xctest_xcpg_devices freed_bytes=$freed"
+  local name="Xcode test/playground devices"
+  skip_if_running "$name" xctest_xcpg_devices Xcode -x Xcode && return 0
+  _run_category "$name" xctest_xcpg_devices \
+    "~/Library/Developer/{XCTestDevices,XCPGDevices} — recreated on next test/preview run
+  These are mostly APFS clones that share disk space: the real gain can be far below the size." \
+    cleanup_xctest_xcpg_devices "" "" \
+    "$HOME/Library/Developer/XCTestDevices" "$HOME/Library/Developer/XCPGDevices"
 }
 
 cleanup_xcode_dt_cache() {
   run_cmd "rm -rf ~/Library/Caches/com.apple.dt.Xcode/*" \
-    zsh -c 'rm -rf "$HOME/Library/Caches/com.apple.dt.Xcode/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/Caches/com.apple.dt.Xcode/"*(DN)'
 }
 category_xcode_dt_cache() {
-  if (( ! SCAN_ONLY )) && pgrep -x Xcode >/dev/null 2>&1; then
-    section "Xcode app cache"
-    printf '  %sXcode is running. Close it and re-run.%s\n' "$C_YELLOW" "$C_RESET"
-    log SKIP "category=xcode_dt_cache reason=app_running app=Xcode"
-    return 0
-  fi
+  skip_if_running "Xcode app cache" xcode_dt_cache Xcode -x Xcode && return 0
   run_category "Xcode app cache" \
     "~/Library/Caches/com.apple.dt.Xcode (separate from DerivedData)" \
     "$HOME/Library/Caches/com.apple.dt.Xcode" cleanup_xcode_dt_cache
@@ -1492,7 +1434,7 @@ category_xcode_dt_cache() {
 
 cleanup_xcode_device_logs() {
   run_cmd "rm -rf ~/Library/Developer/Xcode/DeviceLogs/*" \
-    zsh -c 'rm -rf "$HOME/Library/Developer/Xcode/DeviceLogs/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/Developer/Xcode/DeviceLogs/"*(DN)'
 }
 category_xcode_device_logs() {
   run_category "Xcode iOS device logs" \
@@ -1507,7 +1449,7 @@ cleanup_swiftpm() {
     run_cmd "swift package purge-cache" swift package purge-cache
   else
     run_cmd "rm -rf ~/Library/Caches/org.swift.swiftpm" \
-      zsh -c 'rm -rf "$HOME/Library/Caches/org.swift.swiftpm"'
+      zsh -fc 'rm -rf "$HOME/Library/Caches/org.swift.swiftpm"'
   fi
 }
 category_swiftpm() {
@@ -1517,7 +1459,7 @@ category_swiftpm() {
 
 cleanup_clangd_index() {
   run_cmd "rm -rf ~/.cache/clangd" \
-    zsh -c 'rm -rf "$HOME/.cache/clangd"'
+    zsh -fc 'rm -rf "$HOME/.cache/clangd"'
 }
 category_clangd_index() {
   run_category "clangd index" "~/.cache/clangd, re-indexed on next open" \
@@ -1525,221 +1467,83 @@ category_clangd_index() {
 }
 
 cleanup_ccache() {
-  have ccache || { log SKIP "category=ccache reason=tool_not_installed"; return 0; }
   run_cmd "ccache --clear" ccache --clear
 }
 category_ccache() {
   run_category "ccache" "compiler cache, refilled on miss" \
-    "$HOME/Library/Caches/ccache" cleanup_ccache
+    "$HOME/Library/Caches/ccache" cleanup_ccache ccache
 }
 
-cleanup_cargo_registry() {
-  local rc=0
-  run_cmd "rm -rf ~/.cargo/registry/cache" \
-    zsh -c 'rm -rf "$HOME/.cargo/registry/cache"' || rc=$?
-  run_cmd "rm -rf ~/.cargo/registry/src" \
-    zsh -c 'rm -rf "$HOME/.cargo/registry/src"' || rc=$?
-  return $rc
-}
 category_cargo_registry() {
-  local total=0 p
-  for p in "$HOME/.cargo/registry/cache" "$HOME/.cargo/registry/src"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
-  if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Cargo registry" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=cargo_registry bytes=$total"
-    fi
-    return 0
-  fi
-  section "Cargo registry"
-  printf '  ~/.cargo/registry/{cache,src} — re-downloaded on next build\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=cargo_registry reason=empty"
-    return 0
-  fi
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=cargo_registry size_bytes=$total"
-    return 0
-  fi
-  cleanup_cargo_registry || { log ERROR "category=cargo_registry rc=$?"; return 0; }
-  local after=0
-  for p in "$HOME/.cargo/registry/cache" "$HOME/.cargo/registry/src"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=cargo_registry freed_bytes=$freed"
+  run_paths_category "Cargo registry" cargo_registry \
+    "~/.cargo/registry/{cache,src} — re-downloaded on next build" \
+    "$HOME/.cargo/registry/cache" "$HOME/.cargo/registry/src"
 }
 
 cleanup_go_caches() {
   local rc=0
-  have go || { log SKIP "category=go_caches reason=tool_not_installed"; return 0; }
   run_cmd "go clean -modcache" go clean -modcache || rc=$?
   run_cmd "go clean -cache"    go clean -cache || rc=$?
   return $rc
 }
 category_go_caches() {
-  if ! have go; then
-    if (( ! SCAN_ONLY )); then
-      section "Go caches"
-      printf '  %sgo not installed, skipping%s\n' "$C_DIM" "$C_RESET"
-    fi
-    log SKIP "category=go_caches reason=tool_not_installed"
-    return 0
+  local key dir
+  local -a dirs=()
+  if have go; then
+    for key in GOMODCACHE GOCACHE; do
+      dir="$(go env "$key" 2>/dev/null || true)"
+      if [[ -z "$dir" ]]; then
+        if (( ! SCAN_ONLY )); then
+          section "Go caches"
+          printf '  %sgo env %s returned empty, skipping%s\n' "$C_YELLOW" "$key" "$C_RESET"
+        fi
+        log SKIP "category=go_caches reason=tool_error key=$key"
+        return 0
+      fi
+      dirs+=("$dir")
+    done
   fi
-  local mod_path build_path total=0 p
-  mod_path="$(go env GOMODCACHE 2>/dev/null || true)"
-  build_path="$(go env GOCACHE 2>/dev/null || true)"
-  if [[ -z "$mod_path" ]]; then
-    if (( ! SCAN_ONLY )); then
-      section "Go caches"
-      printf '  %sgo env GOMODCACHE returned empty, skipping%s\n' "$C_YELLOW" "$C_RESET"
-    fi
-    log SKIP "category=go_caches reason=tool_error key=GOMODCACHE"
-    return 0
-  fi
-  if [[ -z "$build_path" ]]; then
-    if (( ! SCAN_ONLY )); then
-      section "Go caches"
-      printf '  %sgo env GOCACHE returned empty, skipping%s\n' "$C_YELLOW" "$C_RESET"
-    fi
-    log SKIP "category=go_caches reason=tool_error key=GOCACHE"
-    return 0
-  fi
-  for p in "$mod_path" "$build_path"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
-  if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Go caches" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=go_caches bytes=$total"
-    fi
-    return 0
-  fi
-  section "Go caches"
-  printf '  GOMODCACHE=%s\n' "$mod_path"
-  printf '  GOCACHE=%s\n' "$build_path"
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=go_caches reason=empty"
-    return 0
-  fi
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=go_caches size_bytes=$total"
-    return 0
-  fi
-  cleanup_go_caches || { log ERROR "category=go_caches rc=$?"; return 0; }
-  local after=0
-  for p in "$mod_path" "$build_path"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=go_caches freed_bytes=$freed"
+  local where="${(j:, :)dirs}"
+  _run_category "Go caches" go_caches "module and build cache: ${where//$HOME/~}" \
+    cleanup_go_caches go "" "${dirs[@]}"
 }
 
 cleanup_composer() {
-  have composer || { log SKIP "category=composer reason=tool_not_installed"; return 0; }
   run_cmd "composer clear-cache" composer clear-cache
 }
 category_composer() {
   run_category "Composer cache" "PHP Composer package cache" \
-    "$HOME/Library/Caches/composer" cleanup_composer
+    "$HOME/Library/Caches/composer" cleanup_composer composer
 }
 
 cleanup_sccache() {
-  have sccache || { log SKIP "category=sccache reason=tool_not_installed"; return 0; }
   run_cmd "sccache --stop-server (best-effort)" sccache --stop-server || true
   run_cmd "rm -rf ~/Library/Caches/Mozilla.sccache" \
-    zsh -c 'rm -rf "$HOME/Library/Caches/Mozilla.sccache"'
+    zsh -fc 'rm -rf "$HOME/Library/Caches/Mozilla.sccache"'
 }
 category_sccache() {
   run_category "sccache" "Mozilla sccache disk cache (server stopped first)" \
-    "$HOME/Library/Caches/Mozilla.sccache" cleanup_sccache
+    "$HOME/Library/Caches/Mozilla.sccache" cleanup_sccache sccache
 }
 
 cleanup_bazel() {
-  if have bazel; then
-    run_cmd "bazel shutdown (best-effort)" bazel shutdown || true
-  fi
-  local rc=0 p partial=0
-  for p in "/private/var/tmp/_bazel_${USER:-$(id -un)}" "$HOME/Library/Caches/bazel"; do
-    [[ -d "$p" ]] || continue
-    local rel
-    case "$p" in
-      "$HOME"/*) rel="~/${p#$HOME/}" ;;
-      *) rel="$p" ;;
-    esac
-    run_cmd "rm -rf $rel" zsh -c "rm -rf ${(q)p}" || { rc=$?; partial=1; }
-  done
-  if (( partial )); then
+  local rc=0
+  run_cmd "bazel shutdown (best-effort)" bazel shutdown || true
+  _delete_paths "$@" || rc=$?
+  if (( rc )); then
     printf '  %sWARNING:%s Bazel cache partially deleted — daemon or IDE held file locks.\n' "$C_RED" "$C_RESET"
-    printf '           Close your IDE, then re-run: %sbazel shutdown && rm -rf /private/var/tmp/_bazel_%s%s\n' \
-      "$C_BOLD" "${USER:-$(id -un)}" "$C_RESET"
+    printf '           Close your IDE, then re-run: %sbazel shutdown && rm -rf %s%s\n' "$C_BOLD" "$1" "$C_RESET"
     log WARN "category=bazel partial_delete=true"
   fi
   return $rc
 }
 category_bazel() {
-  if ! have bazel; then
-    if (( ! SCAN_ONLY )); then
-      section "Bazel cache"
-      printf '  %sbazel not installed, skipping%s\n' "$C_DIM" "$C_RESET"
-    fi
-    log SKIP "category=bazel reason=tool_not_installed"
-    return 0
-  fi
-  local total=0 p
-  for p in "/private/var/tmp/_bazel_${USER:-$(id -un)}" "$HOME/Library/Caches/bazel"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
-  if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Bazel cache" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=bazel bytes=$total"
-    fi
-    return 0
-  fi
-  section "Bazel cache"
-  printf '  /private/var/tmp/_bazel_%s and ~/Library/Caches/bazel\n' "$USER"
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=bazel reason=empty"
-    return 0
-  fi
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=bazel size_bytes=$total"
-    return 0
-  fi
-  cleanup_bazel || { log ERROR "category=bazel rc=$?"; return 0; }
-  local after=0
-  for p in "/private/var/tmp/_bazel_${USER:-$(id -un)}" "$HOME/Library/Caches/bazel"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=bazel freed_bytes=$freed"
+  # USER comes from the environment: a "/" in it must not lead the rm elsewhere.
+  local user="${USER:-}"
+  [[ -n "$user" && "$user" != */* ]] || user="$(id -un)"
+  local system="/private/var/tmp/_bazel_$user"
+  _run_category "Bazel cache" bazel "$system and ~/Library/Caches/bazel" \
+    cleanup_bazel bazel "" "$system" "$HOME/Library/Caches/bazel"
 }
 
 # ── Container VMs (Tier 2 umbrella) ──
@@ -1749,39 +1553,37 @@ category_bazel() {
 
 _VM_PRUNED=0  # set by _vm_cleanup_one: 1 only when the prune was confirmed and succeeded
 _vm_cleanup_one() {
-  # _vm_cleanup_one <tool-name> <disk-image-path> <prune-cmd...>
-  local tool="$1" disk="$2"; shift 2
-  local before=0 after=0
+  # _vm_cleanup_one <tool-name> <disk-image-path> <upper or ""> <prune-cmd...>
+  # "upper": the prune frees only a part of the disk image.
+  local tool="$1" disk="$2" bound="$3"; shift 3
+  local before rc=0
   _VM_PRUNED=0
-  [[ -e "$disk" ]] && before=$(du_safe "$disk")
+  du_safe "$disk"
+  before=$REPLY
   if (( SCAN_ONLY )); then
-    if (( before > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Container VM: $tool" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + before ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-    fi
+    scan_row "Container VM: $tool" "container_vms tool=$tool" "$before" "$bound"
     return 0
   fi
-  printf '  %s%s%s — disk: %s, image size: %s%s%s\n' \
-    "$C_BOLD" "$tool" "$C_RESET" "$disk" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
+  # The image of an engine may have been moved: "not found" is not "empty".
+  if (( before == 0 )) && [[ -e "$disk" || -z "$bound" ]]; then
+    printf '  %s%s: already empty, skipping%s\n' "$C_DIM" "$tool" "$C_RESET"
+    log SKIP "category=container_vms tool=$tool reason=empty"
+    return 0
+  fi
+  if (( before )); then
+    printf '  %s%s%s — disk: %s, image size: %s%s%s%s\n' "$C_BOLD" "$tool" "$C_RESET" "$disk" \
+      "$C_YELLOW" "$(human_size "$before")" "$C_RESET" "${bound:+ (only a part of it is freed)}"
+  else
+    printf '  %s%s%s — disk image not found at %s, size unknown\n' "$C_BOLD" "$tool" "$C_RESET" "$disk"
+  fi
   if ! confirm "Prune $tool?"; then
     log DECLINE "category=container_vms tool=$tool size_bytes=$before"
     return 0
   fi
-  local rc=0
   run_cmd "$tool prune: $*" "$@" || rc=$?
-  [[ -e "$disk" ]] && after=$(du_safe "$disk")
-  if (( rc != 0 )); then
-    printf '  %sERROR%s %s prune returned rc=%d\n' "$C_RED" "$C_RESET" "$tool" "$rc"
-    log ERROR "category=container_vms tool=$tool rc=$rc"
-    return 0
-  fi
-  _VM_PRUNED=1
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  printf '  %s→ %s pruned, freed %s%s\n' "$C_GREEN" "$tool" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=container_vms tool=$tool freed_bytes=$freed"
+  (( rc == 0 )) && _VM_PRUNED=1
+  du_safe "$disk"
+  finish_cleanup "container_vms tool=$tool" "$rc" "$before" "$REPLY" "$bound" "$disk"
 }
 
 category_container_vms() {
@@ -1796,17 +1598,17 @@ category_container_vms() {
         "$C_DIM" "$C_RESET"
     fi
   fi
-  local any=0 rc=0
+  local any=0 cleaned=$CATEGORIES_CLEANED dry=$DRY_COUNT
 
   if have docker && docker info >/dev/null 2>&1; then
     any=1
     if (( INCLUDE_VOLUMES )); then
       _vm_cleanup_one docker \
-        "$HOME/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw" \
+        "$HOME/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw" upper \
         docker system prune -a -f --volumes
     else
       _vm_cleanup_one docker \
-        "$HOME/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw" \
+        "$HOME/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw" upper \
         docker system prune -a -f
     fi
     # Reclaim helper container actually shrinks Docker.raw on host.
@@ -1815,52 +1617,47 @@ category_container_vms() {
       run_cmd "docker reclaim-space helper" \
         docker run --rm --privileged --pid=host docker/desktop-reclaim-space || true
     fi
+  elif have docker; then
+    any=1
+    (( SCAN_ONLY )) || printf '  %sDocker is not running, skipping it%s\n' "$C_DIM" "$C_RESET"
+    log SKIP "category=container_vms tool=docker reason=engine_not_running"
   else
     log SKIP "category=container_vms tool=docker reason=tool_not_installed"
   fi
 
-  if have orb; then
+  if have orb && have docker; then
     any=1
-    _vm_cleanup_one orbstack "$HOME/.orbstack/data/data.img" \
-      docker builder prune -a -f
+    # By name: the current docker context may belong to another engine.
+    _vm_cleanup_one orbstack "$HOME/.orbstack/data/data.img" upper \
+      docker --context orbstack builder prune -a -f
   else
     log SKIP "category=container_vms tool=orbstack reason=tool_not_installed"
   fi
 
   if have colima; then
     any=1
-    _vm_cleanup_one colima "$HOME/.colima/_lima/colima/diffdisk" \
+    _vm_cleanup_one colima "$HOME/.colima/_lima/colima/diffdisk" upper \
       colima prune
-    # Colima downloaded rootfs/ISO image cache
-    if [[ -d "$HOME/.colima/_cache" ]]; then
-      local col_sz=$(du_safe "$HOME/.colima/_cache")
-      if (( col_sz > 0 )); then
-        if (( SCAN_ONLY )); then
-          printf '  %-36s %s%10s%s\n' "Colima download cache" "$C_YELLOW" "$(human_size "$col_sz")" "$C_RESET"
-          SCAN_TOTAL=$(( SCAN_TOTAL + col_sz ))
-          SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-        elif confirm "Clean Colima download cache (~/.colima/_cache)?"; then
-          local col_rc=0
-          run_cmd "rm -rf ~/.colima/_cache/*" zsh -c 'rm -rf "$HOME/.colima/_cache/"*(DN)' || col_rc=$?
-          if (( col_rc )); then
-            log ERROR "category=container_vms tool=colima_cache rc=$col_rc"
-            rc=$col_rc
-          else
-            local col_after=$(du_safe "$HOME/.colima/_cache")
-            local col_freed=$(( col_sz - col_after ))
-            (( col_freed < 0 )) && col_freed=0
-            TOTAL_FREED=$(( TOTAL_FREED + col_freed ))
-            printf '  %s→ Colima cache cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$col_freed")" "$C_RESET"
-            log CLEAN "category=container_vms tool=colima_cache freed_bytes=$col_freed"
-          fi
-        fi
-      fi
-    fi
     # fstrim inside the VM releases blocks; restart needed for full reclaim.
-    if (( ! SCAN_ONLY )); then
+    # Only after a confirmed, successful prune, like the Docker helper above.
+    if (( ! SCAN_ONLY && _VM_PRUNED )); then
       run_cmd "colima ssh fstrim" colima ssh -- sudo fstrim -a || true
       printf '  %s(restart Colima with `colima stop && colima start` for full reclaim)%s\n' \
         "$C_DIM" "$C_RESET"
+    fi
+    # Colima downloaded rootfs/ISO image cache
+    du_safe "$HOME/.colima/_cache"
+    local col_sz=$REPLY col_rc=0
+    if (( SCAN_ONLY )); then
+      scan_row "Colima download cache" "container_vms tool=colima_cache" "$col_sz"
+    elif (( col_sz > 0 )); then
+      if confirm "Clean Colima download cache (~/.colima/_cache, $(human_size "$col_sz"))?"; then
+        run_cmd "rm -rf ~/.colima/_cache/*" zsh -fc 'rm -rf "$HOME/.colima/_cache/"*(DN)' || col_rc=$?
+        du_safe "$HOME/.colima/_cache"
+        finish_cleanup "container_vms tool=colima_cache" "$col_rc" "$col_sz" "$REPLY"
+      else
+        log DECLINE "category=container_vms tool=colima_cache size_bytes=$col_sz"
+      fi
     fi
   else
     log SKIP "category=container_vms tool=colima reason=tool_not_installed"
@@ -1868,7 +1665,7 @@ category_container_vms() {
 
   if have limactl; then
     any=1
-    _vm_cleanup_one lima "$HOME/.lima/_cache" limactl prune
+    _vm_cleanup_one lima "$HOME/Library/Caches/lima" "" limactl prune
   else
     log SKIP "category=container_vms tool=lima reason=tool_not_installed"
   fi
@@ -1883,9 +1680,9 @@ category_container_vms() {
     done
     [[ -z "$podman_disk" ]] && podman_disk="$HOME/.local/share/containers/podman"
     if (( INCLUDE_VOLUMES )); then
-      _vm_cleanup_one podman "$podman_disk" podman system prune -a -f --volumes
+      _vm_cleanup_one podman "$podman_disk" upper podman system prune -a -f --volumes
     else
-      _vm_cleanup_one podman "$podman_disk" podman system prune -a -f
+      _vm_cleanup_one podman "$podman_disk" upper podman system prune -a -f
     fi
   else
     log SKIP "category=container_vms tool=podman reason=tool_not_installed"
@@ -1894,7 +1691,7 @@ category_container_vms() {
   if (( ! SCAN_ONLY && any == 0 )); then
     printf '  %sno container tools installed, skipping%s\n' "$C_DIM" "$C_RESET"
   fi
-  return $rc
+  count_as_one_category "$cleaned" "$dry"
 }
 
 # ── Browser caches (Tier 2) ──
@@ -1904,277 +1701,87 @@ category_container_vms() {
 # are explicitly NOT touched. Skip-if-running per browser to avoid disk_cache
 # index corruption.
 
-_browser_clean_chromium() {
-  # _browser_clean_chromium <browser-key> <pgrep-path-pattern> <user-data-dir>
-  local key="$1" pgpat="$2" udir="$3"
-  if [[ ! -d "$udir" ]]; then
-    log SKIP "category=browser_caches browser=$key reason=tool_not_installed"
-    return 0
-  fi
-  if (( ! SCAN_ONLY )) && pgrep -f "$pgpat" >/dev/null 2>&1; then
-    printf '  %s%s is running, skipping its caches.%s\n' "$C_YELLOW" "$key" "$C_RESET"
-    log SKIP "category=browser_caches browser=$key reason=app_running"
-    return 0
-  fi
-  local -a leaves=(
-    "Cache/Cache_Data"
-    "Code Cache"
-    "GPUCache"
-    "Service Worker/CacheStorage"
-    "Service Worker/ScriptCache"
-    "DawnGraphiteCache"
-    "DawnWebGPUCache"
-  )
-  # Top-level (not per-profile) shader caches — Chromium gpu/graphite/skia.
-  local -a top_leaves=(
-    "GrShaderCache"
-    "GraphiteDawnCache"
-    "ShaderCache"
-  )
-  local before=0 after=0 prof leaf target
-  # Compute size across (Default + Profile *) × per-profile leaves
-  for prof in "$udir"/Default(N/) "$udir"/Profile\ *(N/); do
-    for leaf in "${leaves[@]}"; do
-      target="$prof/$leaf"
-      [[ -e "$target" ]] && before=$(( before + $(du_safe "$target") ))
-    done
-  done
-  # Add top-level shader cache sizes
-  for leaf in "${top_leaves[@]}"; do
-    target="$udir/$leaf"
-    [[ -e "$target" ]] && before=$(( before + $(du_safe "$target") ))
-  done
-  if (( before == 0 )); then
-    log SKIP "category=browser_caches browser=$key reason=empty"
-    return 0
-  fi
-  if (( SCAN_ONLY )); then
-    printf '  %-36s %s%10s%s\n' "Browser: $key" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-    SCAN_TOTAL=$(( SCAN_TOTAL + before ))
-    SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-    return 0
-  fi
-  printf '  %s%s%s — size: %s%s%s\n' "$C_BOLD" "$key" "$C_RESET" \
-    "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-  if ! confirm "Clean $key caches?"; then
-    log DECLINE "category=browser_caches browser=$key size_bytes=$before"
-    return 0
-  fi
-  local rc=0
-  for prof in "$udir"/Default(N/) "$udir"/Profile\ *(N/); do
-    for leaf in "${leaves[@]}"; do
-      target="$prof/$leaf"
-      [[ -e "$target" ]] || continue
-      run_cmd "rm -rf <profile>/$leaf" zsh -c "rm -rf ${(q)target}" || rc=$?
-    done
-  done
-  for leaf in "${top_leaves[@]}"; do
-    target="$udir/$leaf"
-    [[ -e "$target" ]] || continue
-    run_cmd "rm -rf <browser>/$leaf" zsh -c "rm -rf ${(q)target}" || rc=$?
-  done
-  (( rc == 0 )) || { log ERROR "category=browser_caches browser=$key rc=$rc"; return $rc; }
-  for prof in "$udir"/Default(N/) "$udir"/Profile\ *(N/); do
-    for leaf in "${leaves[@]}"; do
-      target="$prof/$leaf"
-      [[ -e "$target" ]] && after=$(( after + $(du_safe "$target") ))
-    done
-  done
-  for leaf in "${top_leaves[@]}"; do
-    target="$udir/$leaf"
-    [[ -e "$target" ]] && after=$(( after + $(du_safe "$target") ))
-  done
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  printf '  %s→ %s freed %s%s\n' "$C_GREEN" "$key" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=browser_caches browser=$key freed_bytes=$freed"
-}
-
-_browser_clean_safari() {
-  local cdir="$HOME/Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari"
-  if [[ ! -d "$cdir" ]]; then
-    log SKIP "category=browser_caches browser=safari reason=tool_not_installed"
-    return 0
-  fi
-  if (( ! SCAN_ONLY )) && pgrep -x Safari >/dev/null 2>&1; then
-    printf '  %sSafari is running, skipping its caches.%s\n' "$C_YELLOW" "$C_RESET"
-    log SKIP "category=browser_caches browser=safari reason=app_running"
-    return 0
-  fi
-  local before; before=$(du_safe "$cdir")
-  if (( before == 0 )); then
-    log SKIP "category=browser_caches browser=safari reason=empty"
-    return 0
-  fi
-  if (( SCAN_ONLY )); then
-    printf '  %-36s %s%10s%s\n' "Browser: Safari" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-    SCAN_TOTAL=$(( SCAN_TOTAL + before ))
-    SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-    return 0
-  fi
-  printf '  %sSafari%s — size: %s%s%s\n' "$C_BOLD" "$C_RESET" \
-    "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-  if ! confirm "Clean Safari caches?"; then
-    log DECLINE "category=browser_caches browser=safari size_bytes=$before"
-    return 0
-  fi
-  local rc=0
-  run_cmd "rm -rf <safari cache>/*" zsh -c "rm -rf ${(q)cdir}/*(DN)" || rc=$?
-  (( rc == 0 )) || { log ERROR "category=browser_caches browser=safari rc=$rc"; return $rc; }
-  local after; after=$(du_safe "$cdir")
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  printf '  %s→ Safari freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=browser_caches browser=safari freed_bytes=$freed"
-}
-
-_browser_clean_firefox() {
-  local root="$HOME/Library/Caches/Firefox/Profiles"
-  if [[ ! -d "$root" ]]; then
-    log SKIP "category=browser_caches browser=firefox reason=tool_not_installed"
-    return 0
-  fi
-  if (( ! SCAN_ONLY )) && { pgrep -x firefox >/dev/null 2>&1 || pgrep -f '^/Applications/Firefox.app/Contents/MacOS/' >/dev/null 2>&1; }; then
-    printf '  %sFirefox is running, skipping its caches.%s\n' "$C_YELLOW" "$C_RESET"
-    log SKIP "category=browser_caches browser=firefox reason=app_running"
-    return 0
-  fi
-  local -a ff_leaves=("cache2" "startupCache")
-  local before=0 after=0 prof leaf target
-  for prof in "$root"/*.default-release(N/) "$root"/*.default(N/) "$root"/*.dev-edition-default(N/); do
-    for leaf in "${ff_leaves[@]}"; do
-      target="$prof/$leaf"
-      [[ -e "$target" ]] && before=$(( before + $(du_safe "$target") ))
-    done
-  done
-  if (( before == 0 )); then
-    log SKIP "category=browser_caches browser=firefox reason=empty"
-    return 0
-  fi
-  if (( SCAN_ONLY )); then
-    printf '  %-36s %s%10s%s\n' "Browser: Firefox" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-    SCAN_TOTAL=$(( SCAN_TOTAL + before ))
-    SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-    return 0
-  fi
-  printf '  %sFirefox%s — size: %s%s%s\n' "$C_BOLD" "$C_RESET" \
-    "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-  if ! confirm "Clean Firefox caches?"; then
-    log DECLINE "category=browser_caches browser=firefox size_bytes=$before"
-    return 0
-  fi
-  local rc=0
-  for prof in "$root"/*.default-release(N/) "$root"/*.default(N/) "$root"/*.dev-edition-default(N/); do
-    for leaf in "${ff_leaves[@]}"; do
-      target="$prof/$leaf"
-      [[ -e "$target" ]] || continue
-      run_cmd "rm -rf <profile>/$leaf" zsh -c "rm -rf ${(q)target}" || rc=$?
-    done
-  done
-  (( rc == 0 )) || { log ERROR "category=browser_caches browser=firefox rc=$rc"; return $rc; }
-  for prof in "$root"/*.default-release(N/) "$root"/*.default(N/) "$root"/*.dev-edition-default(N/); do
-    for leaf in "${ff_leaves[@]}"; do
-      target="$prof/$leaf"
-      [[ -e "$target" ]] && after=$(( after + $(du_safe "$target") ))
-    done
-  done
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  printf '  %s→ Firefox freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=browser_caches browser=firefox freed_bytes=$freed"
-}
-
-# Generic Chromium-class desktop-app cache cleaner.
-# Used by VS Code, Cursor, Discord, etc. — apps that bundle Electron and use
-# the same Chromium cache leaf names under a single per-app base directory.
-# Same exception shape as the Slack handler: hardcoded base × hardcoded leaves.
-_browser_clean_electron() {
-  local slug="$1" display="$2" pgrep_pat="$3" base="$4"
+_browser_clean() {
+  # _browser_clean <slug> <scan label> <display> <process> <data dir> <cache path>...
+  # <process> is a pattern for the command line, or "=name" for an exact process name.
+  local slug="$1" label="$2" display="$3" process="$4" base="$5"; shift 5
+  local -a probe=(-f "$process")
+  [[ "$process" == "="* ]] && probe=(-x "${process#=}")
+  local logcat="browser_caches browser=$slug" before rc=0
   if [[ ! -d "$base" ]]; then
-    log SKIP "category=browser_caches browser=$slug reason=tool_not_installed"
+    log SKIP "category=$logcat reason=tool_not_installed"
     return 0
   fi
-  if (( ! SCAN_ONLY )) && pgrep -f "$pgrep_pat" >/dev/null 2>&1; then
-    printf '  %s%s is running, skipping its caches.%s\n' "$C_YELLOW" "$display" "$C_RESET"
-    log SKIP "category=browser_caches browser=$slug reason=app_running"
-    return 0
+  SCAN_BLOCKED_BY=""
+  if pgrep "${probe[@]}" >/dev/null 2>&1; then
+    if (( ! SCAN_ONLY )); then
+      printf '  %s%s is running, skipping its caches.%s\n' "$C_YELLOW" "$display" "$C_RESET"
+      log SKIP "category=$logcat reason=app_running"
+      return 0
+    fi
+    SCAN_BLOCKED_BY="$display"
   fi
-  local -a leaves=(
-    "Cache"
-    "Code Cache"
-    "GPUCache"
-    "Service Worker"
-    "DawnGraphiteCache"
-    "DawnWebGPUCache"
-    "CachedData"
-  )
-  case "$slug" in
-    vscode|vscode_insiders|cursor|windsurf|devin|devin_next)
-      # Завантажені архіви розширень; встановлені розширення зберігаються окремо.
-      leaves+=("CachedExtensionVSIXs")
-      ;;
-  esac
-  case "$slug" in
-    devin|devin_next)
-      # Зберігаємо стан вебзастосунків і розмов нових редакторів.
-      leaves=("${(@)leaves:#Service Worker}")
-      ;;
-  esac
-  local before=0 after=0 leaf target
-  for leaf in "${leaves[@]}"; do
-    target="$base/$leaf"
-    [[ -e "$target" ]] && before=$(( before + $(du_safe "$target") ))
-  done
+  du_safe "$@"
+  before=$REPLY
   if (( before == 0 )); then
-    log SKIP "category=browser_caches browser=$slug reason=empty"
+    log SKIP "category=$logcat reason=empty"
     return 0
   fi
   if (( SCAN_ONLY )); then
-    printf '  %-36s %s%10s%s\n' "App cache: $display" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-    SCAN_TOTAL=$(( SCAN_TOTAL + before ))
-    SCAN_COUNT=$(( SCAN_COUNT + 1 ))
+    scan_row "$label: $display" "$logcat" "$before"
     return 0
   fi
   printf '  %s%s%s — size: %s%s%s\n' "$C_BOLD" "$display" "$C_RESET" \
     "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
   if ! confirm "Clean $display caches?"; then
-    log DECLINE "category=browser_caches browser=$slug size_bytes=$before"
+    log DECLINE "category=$logcat size_bytes=$before"
     return 0
   fi
-  local rc=0
-  for leaf in "${leaves[@]}"; do
-    target="$base/$leaf"
-    [[ -e "$target" ]] || continue
-    run_cmd "rm -rf <$slug>/$leaf" zsh -c "rm -rf ${(q)target}" || rc=$?
-  done
-  (( rc == 0 )) || { log ERROR "category=browser_caches browser=$slug rc=$rc"; return $rc; }
-  for leaf in "${leaves[@]}"; do
-    target="$base/$leaf"
-    [[ -e "$target" ]] && after=$(( after + $(du_safe "$target") ))
-  done
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  printf '  %s→ %s freed %s%s\n' "$C_GREEN" "$display" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=browser_caches browser=$slug freed_bytes=$freed"
+  _delete_paths "$@" || rc=$?
+  du_safe "$@"
+  finish_cleanup "$logcat" "$rc" "$before" "$REPLY"
 }
 
-# Slack 5.x stores Chromium-style caches under its sandbox container.
-# Same Chromium leaf list as the other browsers (single profile, no iteration).
-_browser_clean_slack() {
-  local base="$HOME/Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack"
-  if [[ ! -d "$base" ]]; then
-    log SKIP "category=browser_caches browser=slack reason=tool_not_installed"
-    return 0
-  fi
-  if (( ! SCAN_ONLY )) && pgrep -f '^/Applications/Slack.app/Contents/MacOS/' >/dev/null 2>&1; then
-    printf '  %sSlack is running, skipping its caches.%s\n' "$C_YELLOW" "$C_RESET"
-    log SKIP "category=browser_caches browser=slack reason=app_running"
-    return 0
-  fi
+_browser_clean_chromium() {
+  # _browser_clean_chromium <slug> <app name> <user-data-dir>
+  local slug="$1" app="$2" udir="$3" prof leaf
+  local -a targets=()
+  for prof in "$udir"/Default(N/) "$udir"/Profile\ *(N/); do
+    for leaf in "Cache/Cache_Data" "Code Cache" "GPUCache" "Service Worker/CacheStorage" \
+                "Service Worker/ScriptCache" "DawnGraphiteCache" "DawnWebGPUCache"; do
+      targets+=("$prof/$leaf")
+    done
+  done
+  # Top-level (not per-profile) shader caches — Chromium gpu/graphite/skia.
+  for leaf in "GrShaderCache" "GraphiteDawnCache" "ShaderCache"; do
+    targets+=("$udir/$leaf")
+  done
+  _browser_clean "$slug" "Browser" "$app" "$(app_pattern "$app")" "$udir" "${targets[@]}"
+}
+
+_browser_clean_safari() {
+  # Only the contents: the folder itself belongs to Safari's sandbox container.
+  local cdir="$HOME/Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari"
+  _browser_clean safari "Browser" "Safari" "=Safari" "$cdir" "$cdir"/*(DN)
+}
+
+_browser_clean_firefox() {
+  local root="$HOME/Library/Caches/Firefox/Profiles" prof process
+  local -a targets=()
+  for prof in "$root"/*.default-release(N/) "$root"/*.default(N/) "$root"/*.dev-edition-default(N/); do
+    targets+=("$prof/cache2" "$prof/startupCache")
+  done
+  process="$(app_pattern Firefox)"
+  # Every edition (Developer Edition, Nightly) runs as "firefox".
+  pgrep -x firefox >/dev/null 2>&1 && process="=firefox"
+  _browser_clean firefox "Browser" "Firefox" "$process" "$root" "${targets[@]}"
+}
+
+# Desktop apps built on Chromium (Electron): the same cache folder names under one
+# base directory per app. Hardcoded base × hardcoded leaves.
+_browser_clean_electron() {
+  # _browser_clean_electron <slug> <display> <pgrep pattern> <base>
+  local slug="$1" display="$2" pattern="$3" base="$4"
   local -a leaves=(
     "Cache"
     "Code Cache"
@@ -2183,113 +1790,63 @@ _browser_clean_slack() {
     "DawnGraphiteCache"
     "DawnWebGPUCache"
   )
-  local before=0 after=0 leaf target
-  for leaf in "${leaves[@]}"; do
-    target="$base/$leaf"
-    [[ -e "$target" ]] && before=$(( before + $(du_safe "$target") ))
-  done
-  if (( before == 0 )); then
-    log SKIP "category=browser_caches browser=slack reason=empty"
-    return 0
-  fi
-  if (( SCAN_ONLY )); then
-    printf '  %-36s %s%10s%s\n' "App cache: Slack" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-    SCAN_TOTAL=$(( SCAN_TOTAL + before ))
-    SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-    return 0
-  fi
-  printf '  %sSlack%s — size: %s%s%s\n' "$C_BOLD" "$C_RESET" \
-    "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-  if ! confirm "Clean Slack caches?"; then
-    log DECLINE "category=browser_caches browser=slack size_bytes=$before"
-    return 0
-  fi
-  local rc=0
-  for leaf in "${leaves[@]}"; do
-    target="$base/$leaf"
-    [[ -e "$target" ]] || continue
-    run_cmd "rm -rf <slack>/$leaf" zsh -c "rm -rf ${(q)target}" || rc=$?
-  done
-  (( rc == 0 )) || { log ERROR "category=browser_caches browser=slack rc=$rc"; return $rc; }
-  for leaf in "${leaves[@]}"; do
-    target="$base/$leaf"
-    [[ -e "$target" ]] && after=$(( after + $(du_safe "$target") ))
-  done
-  local freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  printf '  %s→ Slack freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=browser_caches browser=slack freed_bytes=$freed"
+  # Slack never had CachedData in its list.
+  [[ "$slug" == slack ]] || leaves+=("CachedData")
+  case "$slug" in
+    vscode|vscode_insiders|cursor|windsurf|devin|devin_next)
+      # Downloaded extension archives; installed extensions live elsewhere.
+      leaves+=("CachedExtensionVSIXs")
+      ;;
+  esac
+  case "$slug" in
+    devin|devin_next)
+      # Holds the state of web apps and conversations in these editors.
+      leaves=("${(@)leaves:#Service Worker}")
+      ;;
+  esac
+  _browser_clean "$slug" "App cache" "$display" "$pattern" "$base" "${(@)leaves/#/$base/}"
 }
 
 category_browser_caches() {
   if (( ! SCAN_ONLY )); then
     section "Browser & Electron-app caches"
     printf '  Safari, Chrome, Arc, Edge, Brave, Firefox, Slack,\n'
-    printf '  VS Code, VS Code Insiders, Cursor, Windsurf, Devin, Devin - Next, Discord, Teams, Notion — лише кеші.\n'
-    printf '  Cookies, history, logins, IndexedDB, and user data are NOT touched.\n'
+    printf '  VS Code, VS Code Insiders, Cursor, Windsurf, Devin, Devin - Next, Discord, Teams, Notion.\n'
+    printf '  Caches only: cookies, history, logins, IndexedDB, and user data are NOT touched.\n'
   fi
-  local before_cleaned=$CATEGORIES_CLEANED
-  local before_freed=$TOTAL_FREED
-  local rc=0
-  _browser_clean_safari || rc=$?
-  _browser_clean_chromium chrome '^/Applications/Google Chrome.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/Google/Chrome" || rc=$?
-  _browser_clean_chromium arc '^/Applications/Arc.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/Arc/User Data" || rc=$?
-  _browser_clean_chromium edge '^/Applications/Microsoft Edge.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/Microsoft Edge" || rc=$?
-  _browser_clean_chromium brave '^/Applications/Brave Browser.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/BraveSoftware/Brave-Browser" || rc=$?
-  _browser_clean_firefox || rc=$?
-  _browser_clean_slack || rc=$?
-  _browser_clean_electron vscode "VS Code" \
-    '^/Applications/Visual Studio Code.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/Code" || rc=$?
+  local support="$HOME/Library/Application Support"
+  local cleaned=$CATEGORIES_CLEANED dry=$DRY_COUNT
+  _browser_clean_safari
+  _browser_clean_chromium chrome "Google Chrome" "$support/Google/Chrome"
+  _browser_clean_chromium arc "Arc" "$support/Arc/User Data"
+  _browser_clean_chromium edge "Microsoft Edge" "$support/Microsoft Edge"
+  _browser_clean_chromium brave "Brave Browser" "$support/BraveSoftware/Brave-Browser"
+  _browser_clean_firefox
+  # Slack 5.x keeps its Chromium caches in its sandbox container.
+  _browser_clean_electron slack "Slack" "$(app_pattern "Slack")" \
+    "$HOME/Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack"
+  _browser_clean_electron vscode "VS Code" "$(app_pattern "Visual Studio Code")" "$support/Code"
   _browser_clean_electron vscode_insiders "VS Code Insiders" \
-    '^/Applications/Visual Studio Code - Insiders.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/Code - Insiders" || rc=$?
-  _browser_clean_electron cursor "Cursor" \
-    '^/Applications/Cursor.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/Cursor" || rc=$?
-  _browser_clean_electron windsurf "Windsurf" \
-    '^/Applications/Windsurf.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/Windsurf" || rc=$?
-  _browser_clean_electron devin "Devin" \
-    '^(/Applications|/Users/[^/]+/Applications)/Devin\.app/Contents/' \
-    "$HOME/Library/Application Support/Devin" || rc=$?
-  _browser_clean_electron devin_next "Devin - Next" \
-    '^(/Applications|/Users/[^/]+/Applications)/Devin - Next\.app/Contents/' \
-    "$HOME/Library/Application Support/Devin - Next" || rc=$?
-  _browser_clean_electron discord "Discord" \
-    '^/Applications/Discord.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/discord" || rc=$?
-  _browser_clean_electron teams "Microsoft Teams" \
-    '^/Applications/Microsoft Teams.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/Microsoft/Teams" || rc=$?
-  _browser_clean_electron notion "Notion" \
-    '^/Applications/Notion.app/Contents/MacOS/' \
-    "$HOME/Library/Application Support/Notion" || rc=$?
-  # Count this category as cleaned if any sub-browser produced freed bytes.
-  if (( TOTAL_FREED > before_freed )); then
-    CATEGORIES_CLEANED=$(( before_cleaned + 1 ))
-  fi
-  return $rc
+    "$(app_pattern "Visual Studio Code - Insiders")" "$support/Code - Insiders"
+  _browser_clean_electron cursor "Cursor" "$(app_pattern "Cursor")" "$support/Cursor"
+  _browser_clean_electron windsurf "Windsurf" "$(app_pattern "Windsurf")" "$support/Windsurf"
+  # For Devin its helper processes count too, not only the main one.
+  _browser_clean_electron devin "Devin" "${$(app_pattern "Devin")%MacOS/}" "$support/Devin"
+  _browser_clean_electron devin_next "Devin - Next" "${$(app_pattern "Devin - Next")%MacOS/}" "$support/Devin - Next"
+  _browser_clean_electron discord "Discord" "$(app_pattern "Discord")" "$support/discord"
+  _browser_clean_electron teams "Microsoft Teams" "$(app_pattern "Microsoft Teams")" "$support/Microsoft/Teams"
+  _browser_clean_electron notion "Notion" "$(app_pattern "Notion")" "$support/Notion"
+  count_as_one_category "$cleaned" "$dry"
 }
 
 # ── User-app additions ──
 
 cleanup_apple_music_stream_cache() {
   run_cmd "rm -rf ~/Library/Caches/com.apple.Music/*" \
-    zsh -c 'rm -rf "$HOME/Library/Caches/com.apple.Music/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/Caches/com.apple.Music/"*(DN)'
 }
 category_apple_music_stream_cache() {
-  if (( ! SCAN_ONLY )) && pgrep -x Music >/dev/null 2>&1; then
-    section "Apple Music stream cache"
-    printf '  %sMusic.app is running. Close it and re-run.%s\n' "$C_YELLOW" "$C_RESET"
-    log SKIP "category=apple_music_stream_cache reason=app_running app=Music"
-    return 0
-  fi
+  skip_if_running "Apple Music stream cache" apple_music_stream_cache Music -x Music && return 0
   run_category "Apple Music stream cache" \
     "~/Library/Caches/com.apple.Music — does NOT contain downloaded songs" \
     "$HOME/Library/Caches/com.apple.Music" cleanup_apple_music_stream_cache
@@ -2297,15 +1854,10 @@ category_apple_music_stream_cache() {
 
 cleanup_mail_downloads() {
   run_cmd "rm -rf <Mail Downloads>/*" \
-    zsh -c 'rm -rf "$HOME/Library/Containers/com.apple.mail/Data/Library/Mail Downloads/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/Containers/com.apple.mail/Data/Library/Mail Downloads/"*(DN)'
 }
 category_mail_downloads() {
-  if (( ! SCAN_ONLY )) && pgrep -x Mail >/dev/null 2>&1; then
-    section "Mail Downloads"
-    printf '  %sMail.app is running. Close it and re-run.%s\n' "$C_YELLOW" "$C_RESET"
-    log SKIP "category=mail_downloads reason=app_running app=Mail"
-    return 0
-  fi
+  skip_if_running "Mail Downloads" mail_downloads Mail -x Mail && return 0
   run_category "Mail Downloads" \
     "extracted attachment copies; originals stay in mailbox .emlx files" \
     "$HOME/Library/Containers/com.apple.mail/Data/Library/Mail Downloads" cleanup_mail_downloads
@@ -2314,56 +1866,31 @@ category_mail_downloads() {
 cleanup_diagnostic_reports() {
   local rc=0
   run_cmd "rm -rf ~/Library/Logs/DiagnosticReports/Retired" \
-    zsh -c 'rm -rf "$HOME/Library/Logs/DiagnosticReports/Retired"' || rc=$?
+    zsh -fc 'rm -rf "$HOME/Library/Logs/DiagnosticReports/Retired"' || rc=$?
   run_cmd "rm -f ~/Library/Logs/DiagnosticReports/*.ips ~/Library/Logs/DiagnosticReports/*.diag" \
-    zsh -c 'rm -f "$HOME/Library/Logs/DiagnosticReports/"*.ips(N) "$HOME/Library/Logs/DiagnosticReports/"*.diag(N)' || rc=$?
-  if id -Gn | tr ' ' '\n' | grep -qx _analyticsusers; then
+    zsh -fc 'rm -f "$HOME/Library/Logs/DiagnosticReports/"*.ips(N) "$HOME/Library/Logs/DiagnosticReports/"*.diag(N)' || rc=$?
+  if _can_clean_system_reports; then
     run_cmd "rm -rf /Library/Logs/DiagnosticReports/Retired" \
-      zsh -c 'rm -rf /Library/Logs/DiagnosticReports/Retired' || rc=$?
+      zsh -fc 'rm -rf /Library/Logs/DiagnosticReports/Retired' || rc=$?
     run_cmd "rm -f /Library/Logs/DiagnosticReports/*.ips /Library/Logs/DiagnosticReports/*.diag" \
-      zsh -c 'rm -f /Library/Logs/DiagnosticReports/*.ips(N) /Library/Logs/DiagnosticReports/*.diag(N)' || rc=$?
+      zsh -fc 'rm -f /Library/Logs/DiagnosticReports/*.ips(N) /Library/Logs/DiagnosticReports/*.diag(N)' || rc=$?
   else
     log SKIP "category=diagnostic_reports reason=insufficient_perms group=_analyticsusers path=/Library/Logs/DiagnosticReports"
   fi
   return $rc
 }
+_can_clean_system_reports() { [[ " $(id -Gn) " == *" _analyticsusers "* ]]; }
+
 category_diagnostic_reports() {
-  local total=0 p
-  for p in "$HOME/Library/Logs/DiagnosticReports" "/Library/Logs/DiagnosticReports"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
-  if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Diagnostic reports" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=diagnostic_reports bytes=$total"
-    fi
-    return 0
+  # The same files that cleanup_diagnostic_reports deletes.
+  local dir="$HOME/Library/Logs/DiagnosticReports" system="/Library/Logs/DiagnosticReports"
+  local -a targets=("$dir"/Retired(N) "$dir"/*.(ips|diag)(N))
+  if _can_clean_system_reports; then
+    targets+=("$system"/Retired(N) "$system"/*.(ips|diag)(N))
   fi
-  section "Diagnostic reports"
-  printf '  ~/Library/Logs/DiagnosticReports + /Library/Logs/DiagnosticReports (.ips/.diag files)\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=diagnostic_reports reason=empty"
-    return 0
-  fi
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=diagnostic_reports size_bytes=$total"
-    return 0
-  fi
-  cleanup_diagnostic_reports || { log ERROR "category=diagnostic_reports rc=$?"; return 0; }
-  local after=0
-  for p in "$HOME/Library/Logs/DiagnosticReports" "/Library/Logs/DiagnosticReports"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=diagnostic_reports freed_bytes=$freed"
+  _run_category "Diagnostic reports" diagnostic_reports \
+    "~/Library/Logs/DiagnosticReports + /Library/Logs/DiagnosticReports (.ips/.diag files)" \
+    cleanup_diagnostic_reports "" "" "${targets[@]}"
 }
 
 # ── IDE log accumulation (G3, spec 2026-05-10-gaps) ──
@@ -2373,69 +1900,22 @@ category_diagnostic_reports() {
 # path is included for completeness (auto-cleanup-180-day policy can
 # fail when products are uninstalled before next-version upgrade).
 
-cleanup_android_studio_logs() {
-  local rc=0
-  run_cmd "rm -rf ~/Library/Logs/Google" \
-    zsh -c 'rm -rf "$HOME/Library/Logs/Google"' || rc=$?
-  run_cmd "rm -rf ~/Library/Logs/JetBrains" \
-    zsh -c 'rm -rf "$HOME/Library/Logs/JetBrains"' || rc=$?
-  return $rc
-}
 
 category_android_studio_logs() {
-  local total=0 p
-  for p in "$HOME/Library/Logs/Google" "$HOME/Library/Logs/JetBrains"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
-  if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Android Studio/IDE logs" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=android_studio_logs bytes=$total"
-    fi
-    return 0
-  fi
-  if pgrep -f '^/Applications/Android Studio.app/Contents/MacOS/' >/dev/null 2>&1; then
-    section "Android Studio + JetBrains IDE logs"
-    printf '  %sAndroid Studio is running. Close it and re-run.%s\n' \
-      "$C_YELLOW" "$C_RESET"
-    log SKIP "category=android_studio_logs reason=app_running app=AndroidStudio"
-    return 0
-  fi
-  section "Android Studio + JetBrains IDE logs"
-  printf '  ~/Library/Logs/Google + ~/Library/Logs/JetBrains (all IDE versions)\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=android_studio_logs reason=empty"
-    return 0
-  fi
-  printf '  Each IDE recreates its log dir on next launch.\n'
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=android_studio_logs size_bytes=$total"
-    return 0
-  fi
-  cleanup_android_studio_logs || { log ERROR "category=android_studio_logs rc=$?"; return 0; }
-  local after=0
-  for p in "$HOME/Library/Logs/Google" "$HOME/Library/Logs/JetBrains"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=android_studio_logs freed_bytes=$freed"
+  local name="Android Studio + JetBrains IDE logs"
+  skip_if_running "$name" android_studio_logs "Android Studio" -f "$(app_pattern "Android Studio")" && return 0
+  run_paths_category "$name" android_studio_logs \
+    "~/Library/Logs/Google + ~/Library/Logs/JetBrains (all IDE versions); recreated on next IDE launch" \
+    "$HOME/Library/Logs/Google" "$HOME/Library/Logs/JetBrains"
 }
 
 # ── Apple Intelligence + on-device ML (G1, spec 2026-05-10-gaps) ──
 
 cleanup_intelligence_platform() {
   run_cmd "pkill -x intelligenceplatformd (best-effort)" \
-    zsh -c 'pkill -x intelligenceplatformd 2>/dev/null; true'
+    zsh -fc 'pkill -x intelligenceplatformd 2>/dev/null; true'
   run_cmd "rm -rf ~/Library/IntelligencePlatform/*" \
-    zsh -c 'rm -rf "$HOME/Library/IntelligencePlatform/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/IntelligencePlatform/"*(DN)'
 }
 
 category_intelligence_platform() {
@@ -2451,74 +1931,32 @@ category_intelligence_platform() {
 # is permanently excluded — it contains user iPhone photos with EXIF.
 
 category_wallpaper_aerials() {
-  local videos="$HOME/Library/Application Support/com.apple.wallpaper/aerials/videos"
-  local thumbs="$HOME/Library/Application Support/com.apple.wallpaper/aerials/thumbnails"
-  local total=0
-  [[ -e "$videos" ]] && total=$(( total + $(du_safe "$videos") ))
-  [[ -e "$thumbs" ]] && total=$(( total + $(du_safe "$thumbs") ))
-
-  if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Wallpaper aerials" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=wallpaper_aerials bytes=$total"
-    fi
-    return 0
-  fi
-
-  if pgrep -x ScreenSaverEngine >/dev/null 2>&1; then
-    section "Wallpaper aerials (videos + thumbnails)"
-    printf '  %sScreensaver is running, skipping (file handles in use).%s\n' \
-      "$C_YELLOW" "$C_RESET"
+  local name="Wallpaper aerials (videos + thumbnails)"
+  local aerials="$HOME/Library/Application Support/com.apple.wallpaper/aerials"
+  if (( ! SCAN_ONLY )) && pgrep -x ScreenSaverEngine >/dev/null 2>&1; then
+    section "$name"
+    printf '  %sScreensaver is running, skipping (file handles in use).%s\n' "$C_YELLOW" "$C_RESET"
     log SKIP "category=wallpaper_aerials reason=screensaver_running"
     return 0
   fi
-  section "Wallpaper aerials (videos + thumbnails)"
-  printf '  ~/Library/Application Support/com.apple.wallpaper/aerials/{videos,thumbnails}\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=wallpaper_aerials reason=empty"
-    return 0
-  fi
-  printf '  Re-downloads automatically on next screensaver activation (requires internet).\n'
-  printf '  Manifest index is preserved; only video and thumbnail files are removed.\n'
-  if ! confirm "Clean wallpaper aerials?"; then
-    log DECLINE "category=wallpaper_aerials size_bytes=$total"
-    return 0
-  fi
-  local rc=0
-  run_cmd "rm -rf <aerials>/videos" zsh -c "rm -rf ${(q)videos}" || rc=$?
-  run_cmd "rm -rf <aerials>/thumbnails" zsh -c "rm -rf ${(q)thumbs}" || rc=$?
-  local after=0
-  [[ -e "$videos" ]] && after=$(( after + $(du_safe "$videos") ))
-  [[ -e "$thumbs" ]] && after=$(( after + $(du_safe "$thumbs") ))
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  if (( rc != 0 )); then
-    report_failed_cleanup wallpaper_aerials "$rc" "$freed"
-    return 0
-  fi
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=wallpaper_aerials freed_bytes=$freed"
+  run_paths_category "$name" wallpaper_aerials \
+    "~/Library/Application Support/com.apple.wallpaper/aerials/{videos,thumbnails}
+  Re-downloads on next screensaver activation (needs internet). The manifest index is kept." \
+    "$aerials/videos" "$aerials/thumbnails"
 }
 
 # ── System-state additions (Tier 2) ──
 
 category_tm_local_snapshots() {
+  local count=0
+  if have tmutil; then
+    count="$(tmutil listlocalsnapshots / 2>/dev/null | grep -c '^com.apple.TimeMachine' || true)"
+  fi
   if (( SCAN_ONLY )); then
-    if have tmutil; then
-      local count
-      count="$(tmutil listlocalsnapshots / 2>/dev/null \
-               | grep -c '^com.apple.TimeMachine' || true)"
-      if (( count > 0 )); then
-        printf '  %-36s %s%10s%s\n' "Time Machine ($count snapshots)" "$C_YELLOW" "APFS delta" "$C_RESET"
-        SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-        log SCAN "category=tm_local_snapshots count=$count"
-      fi
+    if (( count > 0 )); then
+      printf '  %-36s %s%10s%s\n' "Time Machine ($count snapshots)" "$C_YELLOW" "APFS delta" "$C_RESET"
+      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
+      log SCAN "category=tm_local_snapshots count=$count"
     fi
     return 0
   fi
@@ -2528,9 +1966,6 @@ category_tm_local_snapshots() {
     log SKIP "category=tm_local_snapshots reason=tool_not_installed"
     return 0
   fi
-  local count
-  count="$(tmutil listlocalsnapshots / 2>/dev/null \
-           | grep -c '^com.apple.TimeMachine' || true)"
   if (( count == 0 )); then
     printf '  %sno local snapshots, skipping%s\n' "$C_DIM" "$C_RESET"
     log SKIP "category=tm_local_snapshots reason=empty count=0"
@@ -2545,27 +1980,21 @@ category_tm_local_snapshots() {
     return 0
   fi
   run_cmd "tmutil stopbackup (best-effort)" tmutil stopbackup || true
-  local before after freed
-  before="$(df -k / 2>/dev/null | awk 'NR==2{print $4}')"
-  before=${before:-0}
+  local before after rc=0
+  before="$(free_disk_bytes)"
   run_cmd "tmutil thinlocalsnapshots / 999999999999 4" \
-    tmutil thinlocalsnapshots / 999999999999 4 \
-    || { log ERROR "category=tm_local_snapshots rc=$?"; return 0; }
-  after="$(df -k / 2>/dev/null | awk 'NR==2{print $4}')"
-  after=${after:-0}
-  freed=$(( (after - before) * 1024 ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ thinned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=tm_local_snapshots freed_bytes=$freed"
+    tmutil thinlocalsnapshots / 999999999999 4 || rc=$?
+  after="$(free_disk_bytes)"
+  # Free space grows, so "after" and "before" swap places. A dry run cannot know the gain.
+  (( DRY_RUN )) && after=0 before=0
+  finish_cleanup tm_local_snapshots "$rc" "$after" "$before"
 }
 
 # ── LLM and additional app caches (spec 2026-05-13) ──
 
 cleanup_jetbrains_caches() {
   run_cmd "rm -rf ~/Library/Caches/JetBrains" \
-    zsh -c 'rm -rf "$HOME/Library/Caches/JetBrains"'
+    zsh -fc 'rm -rf "$HOME/Library/Caches/JetBrains"'
 }
 
 category_jetbrains_caches() {
@@ -2576,7 +2005,7 @@ category_jetbrains_caches() {
 
 cleanup_macos_software_update() {
   run_cmd "rm -rf ~/Library/Caches/com.apple.SoftwareUpdate/*" \
-    zsh -c 'rm -rf "$HOME/Library/Caches/com.apple.SoftwareUpdate/"*(DN)'
+    zsh -fc 'rm -rf "$HOME/Library/Caches/com.apple.SoftwareUpdate/"*(DN)'
 }
 
 category_macos_software_update() {
@@ -2587,7 +2016,7 @@ category_macos_software_update() {
 
 cleanup_apple_maps_tiles() {
   local p="$HOME/Library/Containers/com.apple.Maps/Data/Library/Caches/com.apple.Maps/MapTiles"
-  run_cmd "rm -rf <Maps>/MapTiles/*" zsh -c "rm -rf ${(q)p}/*(DN)"
+  run_cmd "rm -rf <Maps>/MapTiles/*" zsh -fc "rm -rf ${(q)p}/*(DN)"
 }
 
 category_apple_maps_tiles() {
@@ -2602,53 +2031,26 @@ category_python_extras() {
     "$HOME/.cache/pre-commit"
     "$HOME/Library/Caches/pypoetry"
     "$HOME/.cache/pypoetry"
-    "$HOME/Library/Caches/pip"
   )
-  local total=0 p sz rel
-  for p in "${PATHS[@]}"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
+  # The pip category owns this cache; without pip only this category can clean it.
+  have pip3 || have pip || PATHS+=("$HOME/Library/Caches/pip")
+  local total p rel rc=0
+  du_safe "${PATHS[@]}"
+  total=$REPLY
   if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Python toolchain extras" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=python_extras bytes=$total"
-    fi
+    scan_row "Python toolchain extras" python_extras "$total"
     return 0
   fi
   section "Python toolchain extras"
-  printf '  pre-commit hook venvs, Poetry, pip (XDG path)\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=python_extras reason=empty"
-    return 0
-  fi
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=python_extras size_bytes=$total"
-    return 0
-  fi
-  local rc=0
+  printf '  pre-commit hook venvs, Poetry\n'
+  offer python_extras "$total" || return 0
   for p in "${PATHS[@]}"; do
     [[ -e "$p" ]] || continue
     rel="${p/#$HOME/~}"
-    run_cmd "rm -rf $rel" zsh -c "rm -rf ${(q)p}" || rc=$?
+    run_cmd "rm -rf $rel" /bin/rm -rf -- "$p" || rc=$?
   done
-  local after=0
-  for p in "${PATHS[@]}"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  if (( rc != 0 )); then
-    report_failed_cleanup python_extras "$rc" "$freed"
-    return 0
-  fi
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=python_extras freed_bytes=$freed"
+  du_safe "${PATHS[@]}"
+  finish_cleanup python_extras "$rc" "$total" "$REPLY"
 }
 
 category_node_extras() {
@@ -2656,54 +2058,27 @@ category_node_extras() {
     "$HOME/Library/Caches/node-gyp"
     "$HOME/.npm/_logs"
   )
-  local total=0 p rel
-  for p in "${PATHS[@]}"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
+  local total p rel rc=0
+  du_safe "${PATHS[@]}"
+  total=$REPLY
   if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "Node toolchain extras" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=node_extras bytes=$total"
-    fi
+    scan_row "Node toolchain extras" node_extras "$total"
     return 0
   fi
   section "Node toolchain extras"
   printf '  ~/Library/Caches/node-gyp, ~/.npm/_logs\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=node_extras reason=empty"
-    return 0
-  fi
-  if ! confirm "Clean this?"; then
-    log DECLINE "category=node_extras size_bytes=$total"
-    return 0
-  fi
-  local rc=0
+  offer node_extras "$total" || return 0
   for p in "${PATHS[@]}"; do
     [[ -e "$p" ]] || continue
     rel="${p/#$HOME/~}"
-    run_cmd "rm -rf $rel" zsh -c "rm -rf ${(q)p}" || rc=$?
+    run_cmd "rm -rf $rel" /bin/rm -rf -- "$p" || rc=$?
   done
-  local after=0
-  for p in "${PATHS[@]}"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  if (( rc != 0 )); then
-    report_failed_cleanup node_extras "$rc" "$freed"
-    return 0
-  fi
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=node_extras freed_bytes=$freed"
+  du_safe "${PATHS[@]}"
+  finish_cleanup node_extras "$rc" "$total" "$REPLY"
 }
 
 category_claude_cache() {
+  local note=""
   local -a paths=(
     "$HOME/.claude/cache"
     "$HOME/.claude/paste-cache"
@@ -2715,16 +2090,14 @@ category_claude_cache() {
   # too, plus the npm build (node .../claude-code/cli.js).
   if pgrep -x claude >/dev/null 2>&1 ||
      pgrep -f '(^|/)claude( |$)|claude-code/cli[.]js' >/dev/null 2>&1; then
-    if (( ! SCAN_ONLY )); then
-      printf '  %sWARNING:%s Claude Code is running; keeping ~/.claude/shell-snapshots (live sessions depend on it).\n' \
-        "$C_YELLOW" "$C_RESET"
-    fi
+    note="
+  Claude Code is running: keeping ~/.claude/shell-snapshots, live sessions depend on it."
     log SKIP "category=claude_cache reason=app_running entry=shell-snapshots"
   else
     paths+=("$HOME/.claude/shell-snapshots")
   fi
   run_paths_category "Claude Code caches" "claude_cache" \
-    "Claude Code CLI temporary caches, paste cache, and shell snapshots (~/.claude)" \
+    "Claude Code CLI temporary caches, paste cache, and shell snapshots (~/.claude)$note" \
     "${paths[@]}"
 }
 
@@ -2741,40 +2114,26 @@ category_llm_caches() {
     "$HOME/.cache/torch/kernels"
     "$HOME/.cache/whisper"
     "$HOME/.lmstudio/models"
-    "$HOME/Library/Application Support/nomic.ai/GPT4All"
+    # Model files only: GPT4All keeps its chats (*.chat) in the same folder.
+    "$HOME/Library/Application Support/nomic.ai/GPT4All/"*.(gguf|bin)(N.)
     "$HOME/pinokio/cache"
   )
-  local total=0 p sz rel
-  for p in "${LLM_PATHS[@]}"; do
-    [[ -e "$p" ]] && total=$(( total + $(du_safe "$p") ))
-  done
-
+  local total p sz rel rc=0
+  du_safe "${LLM_PATHS[@]}"
+  total=$REPLY
   if (( SCAN_ONLY )); then
-    if (( total > 0 )); then
-      printf '  %-36s %s%10s%s\n' "AI / LLM model caches" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=llm_caches bytes=$total"
-    fi
+    scan_row "AI / LLM model caches" llm_caches "$total"
     return 0
   fi
-
   section "AI / LLM model caches"
   printf '  Ollama, Hugging Face, PyTorch hub, Whisper, LM Studio, GPT4All, Pinokio cache\n'
-  printf '  Size: %s%s%s\n' "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
-  if (( total == 0 )); then
-    printf '  %salready empty, skipping%s\n' "$C_DIM" "$C_RESET"
-    log SKIP "category=llm_caches reason=empty"
-    return 0
-  fi
 
-  # Per-leaf size breakdown — these can be huge; users want to see which.
+  # Size of each folder: these can be huge, users want to see which.
   for p in "${LLM_PATHS[@]}"; do
-    [[ -e "$p" ]] || continue
-    sz=$(du_safe "$p")
+    du_safe "$p"
+    sz=$REPLY
     (( sz == 0 )) && continue
-    rel="${p/#$HOME/~}"
-    printf '    %s%-58s%s %s%s%s\n' "$C_DIM" "$rel" "$C_RESET" \
+    printf '    %s%-58s%s %s%s%s\n' "$C_DIM" "${p/#$HOME/~}" "$C_RESET" \
       "$C_DIM" "$(human_size "$sz")" "$C_RESET"
   done
 
@@ -2784,32 +2143,16 @@ category_llm_caches() {
       "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
   fi
 
-  if ! confirm "Clean these LLM caches?"; then
-    log DECLINE "category=llm_caches size_bytes=$total"
-    return 0
-  fi
+  offer llm_caches "$total" "Clean these LLM caches?" || return 0
 
-  local rc=0
   for p in "${LLM_PATHS[@]}"; do
     [[ -e "$p" ]] || continue
     rel="${p/#$HOME/~}"
-    run_cmd "rm -rf $rel" zsh -c "rm -rf ${(q)p}" || rc=$?
+    run_cmd "rm -rf $rel" /bin/rm -rf -- "$p" || rc=$?
   done
 
-  local after=0
-  for p in "${LLM_PATHS[@]}"; do
-    [[ -e "$p" ]] && after=$(( after + $(du_safe "$p") ))
-  done
-  local freed=$(( total - after ))
-  (( freed < 0 )) && freed=0
-  if (( rc != 0 )); then
-    report_failed_cleanup llm_caches "$rc" "$freed"
-    return 0
-  fi
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=llm_caches freed_bytes=$freed"
+  du_safe "${LLM_PATHS[@]}"
+  finish_cleanup llm_caches "$rc" "$total" "$REPLY"
 }
 
 category_macos_installers() {
@@ -2824,55 +2167,350 @@ category_macos_installers() {
     return 0
   fi
   if (( SCAN_ONLY )); then
-    local total_inst=0 inst
-    for inst in "${installers[@]}"; do
-      [[ "$inst" == /Applications/Install\ macOS\ *.app ]] || continue
-      total_inst=$(( total_inst + $(du_safe "$inst") ))
-    done
-    if (( total_inst > 0 )); then
-      printf '  %-36s %s%10s%s\n' "macOS installers" "$C_YELLOW" "$(human_size "$total_inst")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + total_inst ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=macos_installers bytes=$total_inst"
-    fi
+    du_safe "${installers[@]}"
+    scan_row "macOS installers" macos_installers "$REPLY"
     return 0
   fi
   section "Stale macOS installers"
   printf '  /Applications/Install macOS *.app — 12-15 GB stub installers\n'
-  local app name size before=0 after_total=0 cat_freed=0 any=0 rc=0 one_rc
+  local app name size rc cleaned=$CATEGORIES_CLEANED dry=$DRY_COUNT
   for app in "${installers[@]}"; do
     # Paranoid re-check that the path matches the literal pattern
     [[ "$app" == /Applications/Install\ macOS\ *.app ]] || continue
     name="${app:t}"
-    size="$(du_safe "$app")"
-    before=$(( before + size ))
+    du_safe "$app"
+    size=$REPLY
     printf '  %s%s%s — %s%s%s\n' "$C_BOLD" "$name" "$C_RESET" \
       "$C_YELLOW" "$(human_size "$size")" "$C_RESET"
     if confirm "Delete \"$name\"?"; then
-      one_rc=0
-      run_cmd "rm -rf /Applications/$name" zsh -c "rm -rf ${(q)app}" || one_rc=$?
-      if (( one_rc )); then
-        log ERROR "category=macos_installers app=\"$name\" rc=$one_rc"
-        rc=$one_rc
-        continue
-      fi
-      local after_one=0
-      [[ -e "$app" ]] && after_one=$(du_safe "$app")
-      local one_freed=$(( size - after_one ))
-      (( one_freed < 0 )) && one_freed=0
-      cat_freed=$(( cat_freed + one_freed ))
-      any=1
-      log CLEAN "category=macos_installers app=\"$name\" freed_bytes=$one_freed"
+      rc=0
+      _delete_paths "$app" || rc=$?
+      du_safe "$app"
+      finish_cleanup "macos_installers app=\"$name\"" "$rc" "$size" "$REPLY"
     else
       log DECLINE "category=macos_installers app=\"$name\" size_bytes=$size"
     fi
   done
-  if (( any )); then
-    TOTAL_FREED=$(( TOTAL_FREED + cat_freed ))
-    CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-    printf '  %s→ removed installers, freed %s%s\n' "$C_GREEN" "$(human_size "$cat_freed")" "$C_RESET"
+  count_as_one_category "$cleaned" "$dry"
+}
+
+# ── app builds in project folders ────────────────────────
+#
+# Fourth and last exception to safety rule 1. Every condition is listed in
+# specs/app-builds/spec.md § Safety rule exception. The search root is
+# hardcoded, output locations are an allowlist, and each path is checked again
+# right before it is deleted.
+
+# Folders that are never searched, in lower case (spec, condition 3).
+typeset -a APP_BUILD_EXCLUDED=(
+  rnd node_modules pods vendor deriveddata intermediates .git .claude .build .cxx
+)
+
+# _app_build_location_ok <path relative to the search root>
+# Pure path check: allowed output location and no excluded folder.
+# Sets REPLY to the index of the first folder of the output location.
+_app_build_location_ok() {
+  local rel="$1" part start=0
+  local -a parts=("${(@s:/:)rel}")
+  local n=${#parts}
+  (( n >= 3 )) || return 1
+  for part in "${parts[@]}"; do
+    (( ! ${APP_BUILD_EXCLUDED[(Ie)${part:l}]} )) || return 1
+  done
+
+  local ext="${parts[n]:e:l}" parent="${parts[n-1]}" grandparent="${parts[n-2]}"
+  case "$ext" in
+    apk|aab|ipa|xcarchive) ;;
+    *) return 1 ;;
+  esac
+
+  # start = index of the first folder of the matched output location. It must
+  # be at least 2, so the location sits inside a folder below the root.
+  if [[ "$parent" == builds ]]; then
+    start=$(( n - 1 ))
+  elif [[ "$ext" == xcarchive && "$parent" == build ]]; then
+    start=$(( n - 1 ))
+  elif [[ "$ext" == ipa && "$grandparent/$parent" == build/export ]]; then
+    start=$(( n - 2 ))
+  elif [[ "$ext" == (apk|aab) ]]; then
+    if [[ "$grandparent/$parent" == app/release ]]; then
+      start=$(( n - 2 ))
+    elif (( n >= 5 )) && [[ "${(j:/:)parts[n-4,n-2]}" == build/outputs/(apk|bundle) ]]; then
+      start=$(( n - 4 ))
+    elif (( n >= 6 )) && [[ "${(j:/:)parts[n-5,n-3]}" == build/outputs/(apk|bundle) ]]; then
+      start=$(( n - 5 ))
+    fi
   fi
-  return $rc
+  REPLY=$start
+  (( start >= 2 ))
+}
+
+# git without inherited repository or pathspec overrides, or repo-configured
+# fsmonitor commands.
+_app_build_git() {
+  local dir="$1"; shift
+  /usr/bin/env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
+    -u GIT_LITERAL_PATHSPECS -u GIT_GLOB_PATHSPECS \
+    -u GIT_NOGLOB_PATHSPECS -u GIT_ICASE_PATHSPECS \
+    git -C "$dir" -c core.fsmonitor=false "$@" </dev/null 2>/dev/null
+}
+
+# _app_build_untracked <build> — true only if git proves the build is untracked.
+# No output from ls-files is not proof on its own: a wrong core.worktree, a
+# bare repository or a case-only rename can all hide a tracked file.
+_app_build_untracked() {
+  local p="$1" real="${1:A}" inside="" top="" spec="" out=""
+  inside="$(_app_build_git "${p:h}" rev-parse --is-inside-work-tree)" || return 1
+  [[ "$inside" == true ]] || return 1
+  top="$(_app_build_git "${p:h}" rev-parse --show-toplevel)" || return 1
+  [[ -n "$top" ]] || return 1
+  top="${top:A}"
+  # The work tree git uses must really contain the build.
+  [[ "$real" == "$top"/* ]] || return 1
+  # Run from the top: icase does not apply to a subfolder prefix.
+  spec=":(top,icase,literal)${real#$top/}"
+  out="$(_app_build_git "$top" ls-files -- "$spec")" || return 1
+  [[ -z "$out" ]] || return 1
+  # Without exclude options, --others also lists ignored files.
+  out="$(_app_build_git "$top" ls-files --others -- "$spec")" || return 1
+  [[ -n "$out" ]]
+}
+
+# _app_build_safe <root> <build> — true only if every condition except age
+# holds. Anything that cannot be confirmed counts as unsafe.
+_app_build_safe() {
+  local root="$1" p="$2" nested=""
+  local rel="${p#$root/}"
+  [[ "$p" == "$root/$rel" ]] || return 1
+  [[ ! -L "$HOME/Documents" && ! -L "$root" ]] || return 1
+  _app_build_location_ok "$rel" || return 1
+  [[ ! -L "$p" ]] || return 1
+  if [[ "${p:e:l}" == xcarchive ]]; then
+    [[ -d "$p" ]] || return 1
+    # An archive with its own git history is never deleted.
+    nested="$(/usr/bin/find -P "$p" -iname .git -print 2>/dev/null)" || return 1
+    [[ -z "$nested" ]] || return 1
+  else
+    [[ -f "$p" ]] || return 1
+  fi
+  # Fails if any folder between the root and the build is a symlink.
+  [[ "${p:A}" == "${root:A}/$rel" ]] || return 1
+  _app_build_untracked "$p"
+}
+
+# _app_build_mtime <build> — echo its modification time in epoch seconds.
+# For an archive, the newest item in it counts, including the archive itself.
+# Fails if any part of it cannot be read.
+_app_build_mtime() {
+  local newest=""
+  newest="$(/usr/bin/find -P "$1" -exec /usr/bin/stat -f %m {} + 2>/dev/null \
+    | /usr/bin/awk 'NR == 1 || $1 > max { max = $1 } END { if (NR) print max }')" || return 1
+  [[ -n "$newest" ]] || return 1
+  echo "$newest"
+}
+
+# _app_build_old <build> — true if it was last modified at least 7 days ago.
+# An unreadable or future date counts as recent.
+_app_build_old() {
+  local mtime="" now=""
+  mtime="$(_app_build_mtime "$1")" || return 1
+  now="$(/bin/date +%s)" || return 1
+  (( now - mtime >= 7 * 86400 ))
+}
+
+# _app_build_project <root> <build> — print the project name used for grouping,
+# with control characters and quotes escaped so it is safe to show and log.
+# Uses print -r because echo would turn the escapes back into raw characters.
+_app_build_project() {
+  local root="$1" p="$2" top="" name="" REPLY=""
+  local root_real="${root:A}" rel="${p#$root/}"
+  top="$(_app_build_git "${p:h}" rev-parse --show-toplevel)" || top=""
+  if [[ -n "$top" && "$top" == "$root_real"/* ]]; then
+    name="${(V)top#$root_real/}"
+    print -r -- "${name//\"/\\\"}"
+    return 0
+  fi
+  # The repository is the search root or above it: use up to two folders,
+  # stopping before the output location.
+  _app_build_location_ok "$rel" || return 1
+  local last=$(( REPLY - 1 ))
+  (( last > 2 )) && last=2
+  local -a parts=("${(@s:/:)rel}")
+  name="${(V)${(j:/:)parts[1,last]}}"
+  print -r -- "${name//\"/\\\"}"
+}
+
+# _app_builds_delete <root> <project> <kind> <build>...
+# Checks each build again, deletes it and records the result.
+_app_builds_delete() {
+  local root="$1" project="$2" kind="$3"; shift 3
+  local p one_rc rc=0 before=0 after=0 tried=0
+  for p in "$@"; do
+    if ! _app_build_safe "$root" "$p" || ! _app_build_old "$p"; then
+      printf '  %skept, changed since it was listed:%s %s\n' \
+        "$C_YELLOW" "$C_RESET" "${(V)p#$root/}"
+      log SKIP "category=app_builds project=\"$project\" reason=changed"
+      continue
+    fi
+    tried=1
+    du_safe "$p"
+    before=$(( before + REPLY ))
+    one_rc=0
+    if [[ "$kind" == archives ]]; then
+      run_cmd "delete archive" /bin/rm -rf -- "$p" || one_rc=$?
+    else
+      run_cmd "delete build file" /bin/rm -f -- "$p" || one_rc=$?
+    fi
+    (( one_rc )) && rc=$one_rc
+    du_safe "$p"
+    after=$(( after + REPLY ))
+  done
+  (( tried )) || return 0
+  finish_cleanup "app_builds project=\"$project\" kind=$kind" "$rc" "$before" "$after"
+}
+
+# _app_builds_find <root> — print possible builds, separated by NUL. Walking the
+# tree is what takes the time, so several find processes share it.
+_app_builds_find() {
+  local root="$1" dir fd name
+  local -a dirs=() slice=() fds=() skip=()
+  local -i workers=8 w=0 i=0
+  for name in "${APP_BUILD_EXCLUDED[@]}"; do
+    skip+=(-o -iname "$name")
+  done
+  shift skip   # drop the first -o
+  # A build is at least three levels below the root (_app_build_location_ok), so
+  # starting from the second level misses nothing.
+  for dir in "$root"/*(/DN); do
+    name="${dir:t:l}"
+    [[ "$name" == *.xcarchive ]] || (( ${APP_BUILD_EXCLUDED[(Ie)$name]} )) || dirs+=("$dir"/*(/DN))
+  done
+  for (( w = 1; w <= workers && w <= ${#dirs}; w++ )); do
+    slice=()
+    for (( i = w; i <= ${#dirs}; i += workers )); do slice+=("${dirs[i]}"); done
+    exec {fd}< <(/usr/bin/find -P "${slice[@]}" \
+      \( -type d \( "${skip[@]}" \) -prune \) \
+      -o \( -type d -iname '*.xcarchive' -prune -print0 \) \
+      -o \( -type f \( -iname '*.apk' -o -iname '*.aab' -o -iname '*.ipa' \) -print0 \) \
+      2>/dev/null)
+    fds+=("$fd")
+  done
+  for fd in "${fds[@]}"; do
+    /bin/cat <&"$fd"
+    exec {fd}<&-
+  done
+}
+
+category_app_builds() {
+  local root="$HOME/Documents/Projects"
+  local p project size mtime day note confirm_text
+  local i total=0 file_bytes archive_bytes cleaned=$CATEGORIES_CLEANED dry=$DRY_COUNT
+  # Parallel arrays, one entry per build.
+  local -a b_path=() b_project=() b_old=() b_size=() files=() archives=()
+  local -aU projects=()
+
+  if ! have git; then
+    log SKIP "category=app_builds reason=tool_not_installed"
+    return 0
+  fi
+  if [[ -L "$HOME/Documents" || -L "$root" ]]; then
+    log SKIP "category=app_builds reason=symlinked_root"
+    return 0
+  fi
+
+  if (( ! SCAN_ONLY )); then
+    section "App builds"
+    printf '  finished APK, AAB, IPA and xcarchive builds in ~/Documents/Projects\n'
+    printf '  %ssearching (this can take a minute)...%s\n' "$C_DIM" "$C_RESET"
+  fi
+
+  while IFS= read -r -d '' p; do
+    _app_build_safe "$root" "$p" || continue
+    if _app_build_old "$p"; then
+      b_old+=(1)
+    elif (( SCAN_ONLY )); then
+      continue
+    else
+      b_old+=(0)
+    fi
+    du_safe "$p"
+    size=$REPLY
+    (( b_old[-1] )) && total=$(( total + size ))
+    b_path+=("$p")
+    b_size+=("$size")
+    if (( ! SCAN_ONLY )); then
+      project="$(_app_build_project "$root" "$p")" || project="unknown"
+      b_project+=("$project")
+      projects+=("$project")
+    fi
+  done < <(_app_builds_find "$root")
+
+  if (( SCAN_ONLY )); then
+    scan_row "App builds" app_builds "$total"
+    return 0
+  fi
+
+  if (( ${#b_path} == 0 )); then
+    printf '  %snone found, skipping%s\n' "$C_DIM" "$C_RESET"
+    log SKIP "category=app_builds reason=empty"
+    return 0
+  fi
+  printf '  Size: %s%s%s can be deleted; builds from the last 7 days are kept\n' \
+    "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
+  (( total > 0 )) || log SKIP "category=app_builds reason=empty"
+
+  # Sorted by name, so the prompts come in the same order on every run.
+  for project in "${(@o)projects}"; do
+    files=(); archives=(); file_bytes=0; archive_bytes=0
+    printf '\n  %s%s%s\n' "$C_BOLD" "$project" "$C_RESET"
+    for (( i = 1; i <= ${#b_path}; i++ )); do
+      [[ "${b_project[i]}" == "$project" ]] || continue
+      p="${b_path[i]}"
+      size="${b_size[i]}"
+      day="unknown date"
+      if mtime="$(_app_build_mtime "$p")"; then
+        day="$(/bin/date -r "$mtime" +%Y-%m-%d)" || day="unknown date"
+      fi
+      note=""
+      if (( ! b_old[i] )); then
+        note="  (kept: recent)"
+      elif [[ "${p:e:l}" == xcarchive ]]; then
+        archives+=("$p")
+        archive_bytes=$(( archive_bytes + size ))
+      else
+        files+=("$p")
+        file_bytes=$(( file_bytes + size ))
+      fi
+      printf '    %s  %10s  %s%s\n' "$day" "$(human_size "$size")" "${(V)p#$root/}" "$note"
+    done
+
+    if (( ${#files} )); then
+      # confirm_explicit: --yes must not delete builds.
+      if confirm_explicit "Delete ${#files} build file(s), $(human_size "$file_bytes"), from $project?"; then
+        _app_builds_delete "$root" "$project" files "${files[@]}"
+      else
+        log DECLINE "category=app_builds project=\"$project\" kind=files size_bytes=$file_bytes"
+      fi
+    fi
+
+    if (( ${#archives} )); then
+      printf '  %sWARNING: an xcarchive may hold the only symbols (dSYMs) for reading crash reports.%s\n' \
+        "$C_RED" "$C_RESET"
+      # Typed DELETE, required even under --yes.
+      printf '  %sType DELETE (all caps) to delete %d archive(s), %s, from %s:%s ' \
+        "$C_RED" "${#archives}" "$(human_size "$archive_bytes")" "$project" "$C_RESET"
+      confirm_text=""
+      read -r confirm_text || confirm_text=""
+      if [[ "$confirm_text" == "DELETE" ]]; then
+        _app_builds_delete "$root" "$project" archives "${archives[@]}"
+      else
+        printf '  kept (did not type DELETE)\n'
+        log DECLINE "category=app_builds project=\"$project\" kind=archives size_bytes=$archive_bytes"
+      fi
+    fi
+  done
+
+  count_as_one_category "$cleaned" "$dry"
 }
 
 # ── version audit ────────────────────────────────────────
@@ -2893,6 +2531,7 @@ npm_latest() {
 }
 
 check_tool_versions() {
+  (( SCAN_ONLY )) && return 0
   section "Tool versions"
   local tool current latest cmp rc=0 up_rc
   for tool in npm yarn pnpm; do
@@ -2933,6 +2572,7 @@ check_tool_versions() {
 }
 
 check_outdated_globals() {
+  (( SCAN_ONLY )) && return 0
   have npm || { log SKIP "category=npm_globals reason=tool_not_installed"; return 0; }
   section "Outdated global npm packages"
   # --parseable output: path:pkg@wanted:pkg@current:pkg@latest
@@ -2975,7 +2615,7 @@ check_outdated_globals() {
 # documented in docs/superpowers/specs/2026-05-30-tier1-and-userdata-additions-design.md:
 #   • category_ios_backups deletes USER DATA (device backups), so it carries
 #     the Xcode-Archives-style typed-DELETE guard that --yes does NOT bypass.
-#   • category_system_maintenance is the only sudo code path; it reclaims no
+#   • category_system_maintenance is the only sudo on this Mac; it reclaims no
 #     disk and is therefore kept OUT of the freed-bytes accounting.
 
 # Xcode per-OS-version debug symbol caches; re-copied from a device on next debug.
@@ -3000,21 +2640,20 @@ category_xcode_docs() {
 # SwiftUI preview simulator device set — can be tens of GB. Trusted tool deletes;
 # size is read from the previews UserData dir for the freed measurement.
 cleanup_xcode_previews() {
-  have xcrun || { log SKIP "category=xcode_previews reason=tool_not_installed"; return 0; }
   run_cmd "xcrun simctl --set previews delete all" \
     xcrun simctl --set previews delete all
 }
 category_xcode_previews() {
   run_category "SwiftUI Preview simulators" \
     "Xcode preview simulator devices (can be tens of GB); recreated on next preview render" \
-    "$HOME/Library/Developer/Xcode/UserData/Previews" cleanup_xcode_previews
+    "$HOME/Library/Developer/Xcode/UserData/Previews" cleanup_xcode_previews xcrun
 }
 
 # Instruments cache — denylisted by the generic ~/Library/Caches sweep
 # (com.apple.*), so it needs its own hardcoded-path category.
 cleanup_instruments_cache() {
   run_cmd "rm -rf ~/Library/Caches/com.apple.dt.Instruments" \
-    zsh -c 'rm -rf "$HOME/Library/Caches/com.apple.dt.Instruments"'
+    zsh -fc 'rm -rf "$HOME/Library/Caches/com.apple.dt.Instruments"'
 }
 category_instruments_cache() {
   run_category "Instruments cache" \
@@ -3043,11 +2682,22 @@ category_desktop_app_caches() {
     "$HOME/Library/Application Support/Steam/steamapps/shadercache"
 }
 
-# Application & crash logs; regenerated as new events occur.
+# App & crash logs; regenerated as new events occur. Folders in ~/Library/Logs that
+# have their own category (with its own prompt and running-app check) are left to it.
+# macOS protects ~/Library/Logs itself from deletion, so only its contents go.
+cleanup_user_logs() {
+  local rc=0
+  run_cmd "rm -rf ~/Library/Logs/*" zsh -fc 'setopt extended_glob
+    rm -rf "$HOME/Library/Logs/"^(CoreSimulator|DiagnosticReports|Google|JetBrains)(DN)' || rc=$?
+  run_cmd "rm -rf ~/Library/Application Support/CrashReporter" \
+    zsh -fc 'rm -rf "$HOME/Library/Application Support/CrashReporter"' || rc=$?
+  return $rc
+}
 category_user_logs() {
-  run_paths_category "User & crash logs" "user_logs" \
-    "App and crash logs; regenerated as new events occur" \
-    "$HOME/Library/Logs" \
+  setopt local_options extended_glob
+  _run_category "User & crash logs" user_logs "App and crash logs; regenerated as new events occur" \
+    cleanup_user_logs "" "" \
+    "$HOME/Library/Logs/"^(CoreSimulator|DiagnosticReports|Google|JetBrains)(DN) \
     "$HOME/Library/Application Support/CrashReporter"
 }
 
@@ -3055,26 +2705,25 @@ category_user_logs() {
 # generic sweep. Deleted via the trusted qlmanage tool, not rm. Size is read
 # from the per-user Darwin cache dir for the freed measurement.
 cleanup_quicklook_cache() {
-  have qlmanage || { log SKIP "category=quicklook_cache reason=tool_not_installed"; return 0; }
   run_cmd "qlmanage -r cache" qlmanage -r cache
 }
 category_quicklook_cache() {
-  local ql="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)com.apple.QuickLook.thumbnailcache"
+  local dir="" size_path="-"
+  dir="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)" && size_path="${dir}com.apple.QuickLook.thumbnailcache"
   run_category "QuickLook thumbnails" \
     "Finder/Quick Look thumbnail cache; rebuilt on next preview" \
-    "$ql" cleanup_quicklook_cache
+    "$size_path" cleanup_quicklook_cache qlmanage
 }
 
 # User font registration database; rebuilt by fontd. Trusted tool; no rm,
 # no sudo. Usually small but legitimate.
 cleanup_font_cache() {
-  have atsutil || { log SKIP "category=font_cache reason=tool_not_installed"; return 0; }
   run_cmd "atsutil databases -removeUser" atsutil databases -removeUser
 }
 category_font_cache() {
   run_category "Font cache (user)" \
     "User font registration database; rebuilt by fontd (usually small)" \
-    "-" cleanup_font_cache
+    "-" cleanup_font_cache atsutil
 }
 
 # iOS/iPadOS device backups (Finder/iTunes). UNLIKE every other category these
@@ -3082,6 +2731,13 @@ category_font_cache() {
 # this is the only copy of their device. Guarded like Xcode Archives: a
 # per-backup listing for informed consent, then a literal-DELETE confirm that
 # --yes does NOT bypass. rm target is the hardcoded MobileSync parent + /*.
+_backup_info() {
+  # _backup_info <backup dir> <Info.plist key> — echo the value, or nothing
+  [[ -f "$1/Info.plist" ]] || return 0
+  # PlistBuddy splits its command on spaces, so they need a backslash.
+  /usr/libexec/PlistBuddy -c "Print :${2// /\\ }" "$1/Info.plist" 2>/dev/null || true
+}
+
 category_ios_backups() {
   local base="$HOME/Library/Application Support/MobileSync/Backup"
   local -a backups=("$base"/*(N/))
@@ -3095,19 +2751,11 @@ category_ios_backups() {
     log SKIP "category=ios_backups reason=empty"
     return 0
   fi
-  local b size before=0
-  for b in "${backups[@]}"; do
-    size="$(du_safe "$b")"
-    before=$(( before + size ))
-  done
-
+  local b before rc=0
+  du_safe "${backups[@]}"
+  before=$REPLY
   if (( SCAN_ONLY )); then
-    if (( before > 0 )); then
-      printf '  %-36s %s%10s%s\n' "iOS device backups" "$C_YELLOW" "$(human_size "$before")" "$C_RESET"
-      SCAN_TOTAL=$(( SCAN_TOTAL + before ))
-      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
-      log SCAN "category=ios_backups bytes=$before"
-    fi
+    scan_row "iOS device backups" ios_backups "$before"
     return 0
   fi
 
@@ -3116,13 +2764,11 @@ category_ios_backups() {
   printf '  %sand cannot be undone unless you also back up to iCloud.%s\n' "$C_RED" "$C_RESET"
   local name date
   for b in "${backups[@]}"; do
-    size="$(du_safe "$b")"
-    name="$(/usr/libexec/PlistBuddy -c "Print :Device Name" "$b/Info.plist" 2>/dev/null)" || true
-    [[ -z "$name" ]] && name="${b:t}"
-    date="$(/usr/libexec/PlistBuddy -c "Print :Last Backup Date" "$b/Info.plist" 2>/dev/null)" || true
-    [[ -z "$date" ]] && date="unknown date"
-    printf '  %s%s%s — %s — %s%s%s\n' "$C_BOLD" "$name" "$C_RESET" \
-      "$date" "$C_YELLOW" "$(human_size "$size")" "$C_RESET"
+    name="$(_backup_info "$b" "Device Name")"
+    date="$(_backup_info "$b" "Last Backup Date")"
+    du_safe "$b"
+    printf '  %s%s%s — %s — %s%s%s\n' "$C_BOLD" "${name:-${b:t}}" "$C_RESET" \
+      "${date:-unknown date}" "$C_YELLOW" "$(human_size "$REPLY")" "$C_RESET"
   done
   printf '  Total: %s%s%s across %d backup(s)\n' \
     "$C_YELLOW" "$(human_size "$before")" "$C_RESET" "${#backups}"
@@ -3142,26 +2788,17 @@ category_ios_backups() {
   fi
 
   run_cmd "rm -rf ~/Library/Application Support/MobileSync/Backup/*" \
-    zsh -c 'rm -rf "$HOME/Library/Application Support/MobileSync/Backup/"*(DN)' || {
-      log ERROR "category=ios_backups rc=$?"
-      return 0
-    }
-
-  local after=0 freed
-  after="$(du_safe "$base")"
-  freed=$(( before - after ))
-  (( freed < 0 )) && freed=0
-  TOTAL_FREED=$(( TOTAL_FREED + freed ))
-  CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
-  printf '  %s→ deleted backups, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
-  log CLEAN "category=ios_backups freed_bytes=$freed"
+    zsh -fc 'rm -rf "$HOME/Library/Application Support/MobileSync/Backup/"*(DN)' || rc=$?
+  du_safe "${backups[@]}"
+  finish_cleanup ios_backups "$rc" "$before" "$REPLY"
 }
 
 # System maintenance — purge inactive RAM and rebuild the Spotlight index.
 # Neither reclaims disk (mdutil temporarily uses MORE); kept OUT of the freed
-# total. The only sudo code path in the script, so it is fully opt-in. Under
-# --dry-run run_cmd prints but never executes, so sudo is never invoked.
+# total. The only sudo that runs on this Mac (colima uses one inside its VM), so it
+# is fully opt-in. Under --dry-run run_cmd only prints, so sudo is never invoked.
 category_system_maintenance() {
+  (( SCAN_ONLY )) && return 0
   section "System maintenance (no disk reclaimed)"
   printf '  %sThese do not free disk space.%s purge frees inactive RAM; mdutil rebuilds\n' "$C_DIM" "$C_RESET"
   printf '  the Spotlight index. Both need sudo (you may be prompted for your password).\n'
@@ -3198,8 +2835,74 @@ category_system_maintenance() {
   printf '  %s→ maintenance complete (no disk reclaimed)%s\n' "$C_GREEN" "$C_RESET"
 }
 
+# Sizes every category at the same time: each one runs in its own subshell, and the
+# rows are printed in registry order. The subshell sends its totals as the last line.
+run_scan() {
+  local row line fd key mark=$'\x1e' finished
+  local -a col fds=() keys=() sums
+  for row in "${CATEGORIES[@]}"; do
+    col=("${(@s:|:)row}")
+    is_category_enabled "$col[1]" "$col[2]" || continue
+    exec {fd}< <(
+      trap - INT TERM HUP
+      run_cat "${col[@]:0:3}"
+      print -r -- "$mark$SCAN_TOTAL $SCAN_UPPER $SCAN_COUNT"
+    )
+    fds+=("$fd")
+    keys+=("$col[1]")
+  done
+  for fd key in "${(@)fds:^keys}"; do
+    finished=0
+    while IFS= read -r line <&"$fd"; do
+      if [[ "$line" == "$mark"* ]]; then
+        sums=(${=line#$mark})
+        SCAN_TOTAL=$(( SCAN_TOTAL + sums[1] ))
+        SCAN_UPPER=$(( SCAN_UPPER + sums[2] ))
+        SCAN_COUNT=$(( SCAN_COUNT + sums[3] ))
+        finished=1
+      else
+        print -r -- "$line"
+      fi
+    done
+    exec {fd}<&-
+    if (( ! finished )); then
+      printf '  %sERROR:%s category %s could not be scanned\n' "$C_RED" "$C_RESET" "$key"
+      log ERROR "category=$key stage=scan"
+    fi
+  done
+}
+
+print_summary() {
+  # print_summary <free disk space before the run>
+  local before="$1" after delta sign="+"
+  printf '\n%s── Summary ────────────────────%s\n' "$C_BOLD" "$C_RESET"
+  if (( DRY_RUN )); then
+    printf '  Dry run: nothing was deleted. Up to %s%s%s could be freed across %d categories\n' \
+      "$C_GREEN" "$(human_size "$DRY_TOTAL")" "$C_RESET" "$DRY_COUNT"
+    if (( DRY_UPPER > 0 )); then
+      printf '  Also a part of %s, where the tool itself decides what goes\n' "$(human_size "$DRY_UPPER")"
+    fi
+    printf '  Log:  %s\n' "$LOG_FILE"
+    log END "freed_total=0 categories_cleaned=0"
+    return 0
+  fi
+  after="$(free_disk_bytes)"
+  delta=$(( after - before ))
+  (( delta < 0 )) && sign="-"
+  printf '  Freed %s%s%s across %d categories (sum of file sizes)\n' \
+    "$C_GREEN" "$(human_size "$TOTAL_FREED")" "$C_RESET" "$CATEGORIES_CLEANED"
+  printf '  Free disk space: %s → %s (%s%s)\n' \
+    "$(human_size "$before")" "$(human_size "$after")" "$sign" "$(human_size "${delta#-}")"
+  if (( TOTAL_FREED - delta > TOTAL_FREED / 10 && TOTAL_FREED > 1073741824 )); then
+    printf '  %sThe disk gained less than the files took: APFS clones and snapshots share space,\n' "$C_DIM"
+    printf '  other programs write meanwhile, and macOS may need a few minutes to release it.%s\n' "$C_RESET"
+  fi
+  printf '  Log:  %s\n' "$LOG_FILE"
+  log END "freed_total=$TOTAL_FREED categories_cleaned=$CATEGORIES_CLEANED disk_free_delta_bytes=$delta"
+}
+
 main() {
-  log START "dry_run=$DRY_RUN yes=$ASSUME_YES prepare_pnpm=$PREPARE_PNPM scan=$SCAN_ONLY only=${ONLY_CATEGORIES:-none} skip=${SKIP_CATEGORIES:-none}"
+  log START "dry_run=$DRY_RUN yes=$ASSUME_YES prepare_pnpm=$PREPARE_PNPM scan=$SCAN_ONLY only=${ONLY_CATEGORIES:-none} skip=${SKIP_CATEGORIES:-none} include_volumes=$INCLUDE_VOLUMES"
 
   printf '%smac-cleaner%s — interactive macOS developer-cache cleaner   run %s\n' \
     "$C_BOLD" "$C_RESET" "$RUN_ID"
@@ -3214,7 +2917,7 @@ main() {
     printf '  %s(dry-run: nothing will be deleted)%s\n' "$C_YELLOW" "$C_RESET"
   fi
   if (( ASSUME_YES )); then
-    printf '  %s(--yes: prompts auto-accepted; Xcode Archives & iOS backups still double-prompt; sudo & npm upgrades still ask)%s\n' "$C_YELLOW" "$C_RESET"
+    printf '  %s(--yes: prompts auto-accepted; Xcode Archives & iOS backups still double-prompt; app builds, sudo & npm upgrades still ask)%s\n' "$C_YELLOW" "$C_RESET"
   fi
   if (( PREPARE_PNPM )); then
     printf '  %s(--prepare-for-pnpm: only npm/yarn caches across all Node versions will be touched)%s\n' "$C_YELLOW" "$C_RESET"
@@ -3230,113 +2933,27 @@ main() {
     printf '  %s(scan mode: calculating reclaimable space, no changes will be made)%s\n\n' "$C_YELLOW" "$C_RESET"
     printf '  %-36s %10s\n' "CATEGORY" "RECLAIMABLE"
     printf '  %-36s %10s\n' "────────────────────────────────────" "───────────"
-  fi
-
-  # Order: smaller/safer first → bigger dev-tool wins → version audit last.
-  # Node / JavaScript
-  run_cat "npm_nvm" "node" category_npm_yarn_all_nvm
-  run_cat "npm_brew" "node" category_npm_yarn_all_brew
-  run_cat "npm" "node" category_npm_cache
-  run_cat "yarn" "node" category_yarn_cache
-  run_cat "pnpm" "node" category_pnpm_store
-  run_cat "bun" "node" category_bun_cache
-  run_cat "deno" "node" category_deno_cache
-  run_cat "node_extras" "node" category_node_extras
-
-  # Python
-  run_cat "uv" "python" category_uv_cache
-  run_cat "pip" "python" category_pip_cache
-  run_cat "python_extras" "python" category_python_extras
-
-  # Homebrew
-  run_cat "brew" "system" category_brew
-
-  # Xcode & iOS
-  run_cat "deriveddata" "xcode" category_xcode_derived
-  run_cat "archives" "xcode" category_xcode_archives
-  run_cat "ios_sim" "xcode" category_ios_sim
-  run_cat "coresimulator" "xcode" category_coresimulator_caches
-  run_cat "coresimulator_logs" "xcode" category_coresimulator_logs
-  run_cat "xctest" "xcode" category_xctest_xcpg_devices
-  run_cat "xcode_dt" "xcode" category_xcode_dt_cache
-  run_cat "xcode_logs" "xcode" category_xcode_device_logs
-  run_cat "xcode_previews" "xcode" category_xcode_previews
-  run_cat "xcode_devicesupport" "xcode" category_xcode_devicesupport
-  run_cat "xcode_docs" "xcode" category_xcode_docs
-  run_cat "instruments" "xcode" category_instruments_cache
-
-  # Mobile Dev
-  run_cat "cocoapods" "mobile" category_cocoapods
-  run_cat "gradle" "mobile" category_gradle
-  run_cat "android_build" "mobile" category_android_build
-  run_cat "android_studio_logs" "mobile" category_android_studio_logs
-  run_cat "expo_metro" "mobile" category_expo_metro
-
-  # Languages & Dev Tools
-  run_cat "swiftpm" "dev" category_swiftpm
-  run_cat "clangd" "dev" category_clangd_index
-  run_cat "ccache" "dev" category_ccache
-  run_cat "sccache" "dev" category_sccache
-  run_cat "cargo" "dev" category_cargo_registry
-  run_cat "go" "dev" category_go_caches
-  run_cat "composer" "dev" category_composer
-  run_cat "bazel" "dev" category_bazel
-  run_cat "jetbrains" "dev" category_jetbrains_caches
-
-  # Containers & VMs
-  run_cat "containers" "containers" category_container_vms
-
-  # Browsers & Web Apps
-  run_cat "browsers" "browsers" category_browser_caches
-
-  # AI & LLM caches
-  run_cat "claude" "ai" category_claude_cache
-  run_cat "llm" "ai" category_llm_caches
-
-  # Desktop Apps & Media
-  run_cat "adobe" "media,apps" category_adobe_media_cache
-  run_cat "desktop_apps" "apps" category_desktop_app_caches
-
-  # Generic Caches, Logs, System Data & User Data
-  run_cat "app_caches" "system" category_app_caches
-  run_cat "temp" "system" category_temp
-  run_cat "dev_dotcaches" "system" category_dev_dotcaches
-  run_cat "user_logs" "system" category_user_logs
-  run_cat "quicklook" "system" category_quicklook_cache
-  run_cat "fonts" "system" category_font_cache
-  run_cat "music" "system" category_apple_music_stream_cache
-  run_cat "mail_downloads" "system" category_mail_downloads
-  run_cat "maps_tiles" "system" category_apple_maps_tiles
-  run_cat "diagnostic_reports" "system" category_diagnostic_reports
-  run_cat "intelligence_platform" "system" category_intelligence_platform
-  run_cat "wallpaper" "system" category_wallpaper_aerials
-  run_cat "software_update" "system" category_macos_software_update
-  run_cat "timemachine" "system" category_tm_local_snapshots
-  run_cat "macos_installers" "system" category_macos_installers
-  run_cat "ios_backups" "userdata" category_ios_backups
-  run_cat "trash" "system" category_trash
-
-  # Audit checks & system maintenance (skipped in scan-only mode)
-  if (( ! SCAN_ONLY )); then
-    run_cat "tool_versions" "audit" check_tool_versions
-    run_cat "npm_globals" "audit" check_outdated_globals
-    run_cat "system_maintenance" "system" category_system_maintenance
-  fi
-
-  if (( SCAN_ONLY )); then
+    run_scan
     printf '  %-36s %10s\n' "────────────────────────────────────" "───────────"
     printf '  %-36s %s%10s%s\n' "Total Reclaimable" "$C_GREEN$C_BOLD" "$(human_size "$SCAN_TOTAL")" "$C_RESET"
+    if (( SCAN_UPPER > 0 )); then
+      printf '  %-36s %10s\n' "≤ rows, not in the total" "$(human_size "$SCAN_UPPER")"
+      printf '\n  ≤ marks an upper bound: the tool itself decides which part of it can go.\n'
+    fi
     printf '\n  Found reclaimable space in %d categories.\n' "$SCAN_COUNT"
     printf '  Run without --scan to clean interactively, or use --only <key> / --skip <key>.\n'
     log SCAN_END "reclaimable_total=$SCAN_TOTAL categories_found=$SCAN_COUNT"
     return 0
   fi
 
-  printf '\n%s── Summary ────────────────────%s\n' "$C_BOLD" "$C_RESET"
-  printf '  Freed %s%s%s across %d categories\n' \
-    "$C_GREEN" "$(human_size "$TOTAL_FREED")" "$C_RESET" "$CATEGORIES_CLEANED"
-  printf '  Log:  %s\n' "$LOG_FILE"
-  log END "freed_total=$TOTAL_FREED categories_cleaned=$CATEGORIES_CLEANED"
+  local row disk_before
+  local -a col
+  disk_before="$(free_disk_bytes)"
+  for row in "${CATEGORIES[@]}"; do
+    col=("${(@s:|:)row}")
+    run_cat "${col[@]:0:3}"
+  done
+  print_summary "$disk_before"
 }
 
 main
