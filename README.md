@@ -21,6 +21,7 @@ No daemons, no config, no dependencies beyond the tools whose caches it cleans.
 | CocoaPods | `~/Library/Caches/CocoaPods` |
 | Gradle | `~/.gradle/caches` *(stops the Gradle/Kotlin daemons first to avoid lock-induced partial deletes)* |
 | Android build cache | `~/.android/build-cache` |
+| App builds | Finished `.apk`, `.aab`, `.ipa` and `.xcarchive` builds in known output folders inside `~/Documents/Projects` *(asks once per project; xcarchives require typing `DELETE`; `--yes` skips neither; builds from the last 7 days are kept)* |
 | Expo / Metro | `~/.expo/cache`, `/tmp/metro-*`, `/tmp/haste-map-*`, `/tmp/react-*` |
 | pip cache | `pip3 cache purge` (or `pip cache purge`) |
 | Python toolchain extras | `~/.cache/pre-commit`, `~/Library/Caches/pypoetry`, `~/.cache/pypoetry`, `~/Library/Caches/pip` |
@@ -96,7 +97,7 @@ These are real System Data contributors but the safety/value tradeoff doesn't fi
 ./mac-cleaner.sh --only <cats>     # clean only specified categories/groups (e.g. --only node,uv)
 ./mac-cleaner.sh --skip <cats>     # skip specified categories/groups (e.g. --skip xcode,trash)
 ./mac-cleaner.sh --dry-run         # preview only — prints every command, deletes nothing
-./mac-cleaner.sh --yes             # auto-accept prompts (Archives & iOS backups still double-prompt)
+./mac-cleaner.sh --yes             # auto-accept prompts (Archives & iOS backups still double-prompt; app builds always ask)
 ./mac-cleaner.sh --include-volumes # also prune Docker/Podman named volumes (DESTROYS DATA)
 ./mac-cleaner.sh --help
 ```
@@ -133,8 +134,9 @@ At the end you get a summary: total bytes freed and number of categories cleaned
 
 ## Safety
 
-- **Nothing is deleted without an explicit prompt.** `--yes` skips the y/N, but the Xcode Archives **and iOS device backups** prompts always require typing the literal string `DELETE`.
-- **iOS device backups are the only user-data category.** They are guarded with a per-backup listing plus the typed-`DELETE` confirm; every other category deletes only regenerable caches.
+- **Nothing is deleted without an explicit prompt.** `--yes` skips the y/N, but the Xcode Archives **and iOS device backups** prompts always require typing the literal string `DELETE`. `--yes` never answers the app builds prompts.
+- **iOS device backups are the only user-data category.** They are guarded with a per-backup listing plus the typed-`DELETE` confirm; apart from app builds, every other category deletes only regenerable caches.
+- **App builds may not be reproducible exactly.** Only files in an allowlist of output folders are offered, such as `builds/`, `build/outputs/` and `app/release/`. Anything tracked by git, outside a git repository, reached through a symlink or inside an `rnd` folder is left alone. Each build is checked again right before it is deleted. An xcarchive may hold the only symbols for reading crash reports, so deleting one requires typing `DELETE`. Full rules: [`specs/app-builds/spec.md`](specs/app-builds/spec.md). Preview: `./mac-cleaner.sh --dry-run --only app_builds`.
 - **`sudo` is used in exactly one place** — the opt-in System maintenance step (`purge` / `mdutil`), which reclaims no disk and is excluded from the freed total. Everything else runs as your user.
 - `--dry-run` prints every command it *would* run, deletes nothing (including the `sudo` maintenance commands).
 - **Graceful abort:** Pressing `Ctrl-C` at any time is caught by a `SIGINT` handler, printing a summary of what was freed so far before exiting cleanly.

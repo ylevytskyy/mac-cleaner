@@ -22,6 +22,7 @@ RUN_ID="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 SCRIPT_NAME="${${ZSH_ARGZERO:-$0}:t}"
 TOTAL_FREED=0
 CATEGORIES_CLEANED=0
+CLEANUP_SKIPPED=0
 
 # ── colors ───────────────────────────────────────────────
 if [[ -t 1 ]]; then
@@ -57,7 +58,7 @@ Flags:
   --list              List all available category keys and groups, then exit.
   --dry-run           Show what would be deleted without deleting. Still prompts.
   --yes, -y           Skip y/N prompts (Xcode Archives & iOS backups still double-prompt;
-                      sudo maintenance and npm global upgrades always ask).
+                      app builds, sudo maintenance and npm global upgrades always ask).
   --prepare-for-pnpm  Clean only npm/yarn caches across nvm + brew Node versions; skip everything else.
   --include-volumes   Also prune Docker/Podman named volumes (DESTROYS DATA). Off by default.
   --help, -h          This message.
@@ -105,6 +106,7 @@ gradle                mobile       Gradle caches (stops daemons first)
 android_build         mobile       Android build cache
 android_studio_logs   mobile       Android Studio & JetBrains IDE logs
 expo_metro            mobile       Expo and Metro bundler caches
+app_builds            mobile       App builds in ~/Documents/Projects (always asks)
 swiftpm               dev          Swift Package Manager cache
 clangd                dev          clangd index
 ccache                dev          ccache compiler cache
@@ -195,7 +197,7 @@ fi
 # Keys and groups accepted by --only / --skip (must match list_categories + run_cat calls in main).
 VALID_CATEGORY_KEYS="npm_nvm npm_brew npm yarn pnpm bun deno uv pip python_extras node_extras brew \
 deriveddata archives ios_sim coresimulator coresimulator_logs xctest xcode_dt xcode_logs xcode_previews \
-xcode_devicesupport xcode_docs instruments cocoapods gradle android_build android_studio_logs expo_metro \
+xcode_devicesupport xcode_docs instruments cocoapods gradle android_build android_studio_logs expo_metro app_builds \
 swiftpm clangd ccache sccache cargo go composer bazel containers browsers adobe desktop_apps claude llm \
 app_caches temp dev_dotcaches user_logs jetbrains quicklook fonts music mail_downloads maps_tiles \
 diagnostic_reports intelligence_platform wallpaper software_update timemachine macos_installers \
@@ -251,6 +253,37 @@ du_safe() {
   local bytes="$(( ${kb:-0} * 1024 ))"
   DU_CACHE[$path]="$bytes"
   echo "$bytes"
+}
+
+# is_file_locked <path> — returns 0 if another process currently holds an flock
+# on <path>, 1 if unlocked, missing, or uncheckable.
+is_file_locked() {
+  setopt local_options no_err_exit
+  local path="$1"
+  [[ -f "$path" ]] || return 1
+  if [[ -x /usr/bin/perl ]]; then
+    /usr/bin/perl -MFcntl=:flock -e '
+      open my $fh, "<", $ARGV[0] or exit 1;
+      exit(flock($fh, LOCK_EX | LOCK_NB) ? 1 : 0);
+    ' "$path" 2>/dev/null
+    return $?
+  fi
+  if have python3; then
+    python3 -c '
+import fcntl, sys
+try:
+    f = open(sys.argv[1], "rb")
+except OSError:
+    sys.exit(1)
+try:
+    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    sys.exit(1)
+except BlockingIOError:
+    sys.exit(0)
+' "$path" 2>/dev/null
+    return $?
+  fi
+  return 1
 }
 
 confirm() {
@@ -413,8 +446,13 @@ run_category() {
     return 0
   fi
 
+  CLEANUP_SKIPPED=0
   local rc=0
   "$cleanup_fn" || rc=$?
+
+  if (( CLEANUP_SKIPPED )); then
+    return 0
+  fi
 
   local after=0
   if [[ "$size_path" != "-" ]]; then
@@ -962,7 +1000,25 @@ category_expo_metro() {
   log CLEAN "category=expo_metro freed_bytes=$freed"
 }
 
+uv_cache_dir() {
+  local dir=""
+  if [[ -n "${UV_CACHE_DIR:-}" ]]; then
+    dir="$UV_CACHE_DIR"
+  elif have uv; then
+    dir="$(uv cache dir 2>/dev/null || true)"
+  fi
+  echo "${dir:-$HOME/.cache/uv}"
+}
+
 cleanup_uv_cache() {
+  local cache_dir
+  cache_dir="$(uv_cache_dir)"
+  if is_file_locked "$cache_dir/.lock"; then
+    printf '  %suv cache is currently in use by another uv process, skipping%s\n' "$C_YELLOW" "$C_RESET"
+    log SKIP "category=uv reason=cache_in_use"
+    CLEANUP_SKIPPED=1
+    return 0
+  fi
   if have uv; then
     run_cmd "uv cache clean" uv cache clean
   elif [[ -d "$HOME/.cache/uv" ]]; then
@@ -971,8 +1027,16 @@ cleanup_uv_cache() {
 }
 
 category_uv_cache() {
+  local cache_dir
+  cache_dir="$(uv_cache_dir)"
+  if (( ! SCAN_ONLY )) && is_file_locked "$cache_dir/.lock"; then
+    section "uv cache"
+    printf '  %suv cache is currently in use by another uv process, skipping%s\n' "$C_YELLOW" "$C_RESET"
+    log SKIP "category=uv reason=cache_in_use"
+    return 0
+  fi
   run_category "uv cache" "uv Python package, wheel, and environment cache" \
-    "$HOME/.cache/uv" cleanup_uv_cache
+    "$cache_dir" cleanup_uv_cache
 }
 
 category_pip_cache() {
@@ -2875,6 +2939,324 @@ category_macos_installers() {
   return $rc
 }
 
+# ── app builds in project folders ────────────────────────
+#
+# Fourth and last exception to safety rule 1. Every condition is listed in
+# specs/app-builds/spec.md § Safety rule exception. The search root is
+# hardcoded, output locations are an allowlist, and each path is checked again
+# right before it is deleted.
+
+# _app_build_location_ok <path relative to the search root>
+# Pure path check: allowed output location and no excluded folder.
+# Sets REPLY to the index of the first folder of the output location.
+_app_build_location_ok() {
+  local rel="$1" part start=0
+  local -a parts=("${(@s:/:)rel}")
+  local n=${#parts}
+  (( n >= 3 )) || return 1
+  for part in "${parts[@]}"; do
+    case "${part:l}" in
+      rnd|node_modules|pods|vendor|deriveddata|intermediates|.git|.claude|.build|.cxx) return 1 ;;
+    esac
+  done
+
+  local ext="${parts[n]:e:l}" parent="${parts[n-1]}" grandparent="${parts[n-2]}"
+  case "$ext" in
+    apk|aab|ipa|xcarchive) ;;
+    *) return 1 ;;
+  esac
+
+  # start = index of the first folder of the matched output location. It must
+  # be at least 2, so the location sits inside a folder below the root.
+  if [[ "$parent" == builds ]]; then
+    start=$(( n - 1 ))
+  elif [[ "$ext" == xcarchive && "$parent" == build ]]; then
+    start=$(( n - 1 ))
+  elif [[ "$ext" == ipa && "$grandparent/$parent" == build/export ]]; then
+    start=$(( n - 2 ))
+  elif [[ "$ext" == (apk|aab) ]]; then
+    if [[ "$grandparent/$parent" == app/release ]]; then
+      start=$(( n - 2 ))
+    elif (( n >= 5 )) && [[ "${(j:/:)parts[n-4,n-2]}" == build/outputs/(apk|bundle) ]]; then
+      start=$(( n - 4 ))
+    elif (( n >= 6 )) && [[ "${(j:/:)parts[n-5,n-3]}" == build/outputs/(apk|bundle) ]]; then
+      start=$(( n - 5 ))
+    fi
+  fi
+  REPLY=$start
+  (( start >= 2 ))
+}
+
+# git without inherited repository or pathspec overrides, or repo-configured
+# fsmonitor commands.
+_app_build_git() {
+  local dir="$1"; shift
+  /usr/bin/env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
+    -u GIT_LITERAL_PATHSPECS -u GIT_GLOB_PATHSPECS \
+    -u GIT_NOGLOB_PATHSPECS -u GIT_ICASE_PATHSPECS \
+    git -C "$dir" -c core.fsmonitor=false "$@" </dev/null 2>/dev/null
+}
+
+# _app_build_untracked <build> — true only if git proves the build is untracked.
+# No output from ls-files is not proof on its own: a wrong core.worktree, a
+# bare repository or a case-only rename can all hide a tracked file.
+_app_build_untracked() {
+  local p="$1" real="${1:A}" inside="" top="" spec="" out=""
+  inside="$(_app_build_git "${p:h}" rev-parse --is-inside-work-tree)" || return 1
+  [[ "$inside" == true ]] || return 1
+  top="$(_app_build_git "${p:h}" rev-parse --show-toplevel)" || return 1
+  [[ -n "$top" ]] || return 1
+  top="${top:A}"
+  # The work tree git uses must really contain the build.
+  [[ "$real" == "$top"/* ]] || return 1
+  # Run from the top: icase does not apply to a subfolder prefix.
+  spec=":(top,icase,literal)${real#$top/}"
+  out="$(_app_build_git "$top" ls-files -- "$spec")" || return 1
+  [[ -z "$out" ]] || return 1
+  # Without exclude options, --others also lists ignored files.
+  out="$(_app_build_git "$top" ls-files --others -- "$spec")" || return 1
+  [[ -n "$out" ]]
+}
+
+# _app_build_safe <root> <build> — true only if every condition except age
+# holds. Anything that cannot be confirmed counts as unsafe.
+_app_build_safe() {
+  local root="$1" p="$2" nested=""
+  local rel="${p#$root/}"
+  [[ "$p" == "$root/$rel" ]] || return 1
+  [[ ! -L "$HOME/Documents" && ! -L "$root" ]] || return 1
+  _app_build_location_ok "$rel" || return 1
+  [[ ! -L "$p" ]] || return 1
+  if [[ "${p:e:l}" == xcarchive ]]; then
+    [[ -d "$p" ]] || return 1
+    # An archive with its own git history is never deleted.
+    nested="$(/usr/bin/find -P "$p" -iname .git -print 2>/dev/null)" || return 1
+    [[ -z "$nested" ]] || return 1
+  else
+    [[ -f "$p" ]] || return 1
+  fi
+  # Fails if any folder between the root and the build is a symlink.
+  [[ "${p:A}" == "${root:A}/$rel" ]] || return 1
+  _app_build_untracked "$p"
+}
+
+# _app_build_mtime <build> — echo its modification time in epoch seconds.
+# For an archive, the newest item in it counts, including the archive itself.
+# Fails if any part of it cannot be read.
+_app_build_mtime() {
+  local newest=""
+  newest="$(/usr/bin/find -P "$1" -exec /usr/bin/stat -f %m {} + 2>/dev/null \
+    | /usr/bin/awk 'NR == 1 || $1 > max { max = $1 } END { if (NR) print max }')" || return 1
+  [[ -n "$newest" ]] || return 1
+  echo "$newest"
+}
+
+# _app_build_old <build> — true if it was last modified at least 7 days ago.
+# An unreadable or future date counts as recent.
+_app_build_old() {
+  local mtime="" now=""
+  mtime="$(_app_build_mtime "$1")" || return 1
+  now="$(/bin/date +%s)" || return 1
+  (( now - mtime >= 7 * 86400 ))
+}
+
+# _app_build_size <build> — echo its size in bytes. du_safe is not used here:
+# it cannot handle a newline in a file name.
+_app_build_size() {
+  local kb=""
+  kb="$( (/usr/bin/du -sk "$1" 2>/dev/null || true) | /usr/bin/awk 'NR==1 {print $1}' )"
+  echo "$(( ${kb:-0} * 1024 ))"
+}
+
+# _app_build_project <root> <build> — print the project name used for grouping,
+# with control characters and quotes escaped so it is safe to show and log.
+# Uses print -r because echo would turn the escapes back into raw characters.
+_app_build_project() {
+  local root="$1" p="$2" top="" name="" REPLY=""
+  local root_real="${root:A}" rel="${p#$root/}"
+  top="$(_app_build_git "${p:h}" rev-parse --show-toplevel)" || top=""
+  if [[ -n "$top" && "$top" == "$root_real"/* ]]; then
+    name="${(V)top#$root_real/}"
+    print -r -- "${name//\"/\\\"}"
+    return 0
+  fi
+  # The repository is the search root or above it: use up to two folders,
+  # stopping before the output location.
+  _app_build_location_ok "$rel" || return 1
+  local last=$(( REPLY - 1 ))
+  (( last > 2 )) && last=2
+  local -a parts=("${(@s:/:)rel}")
+  name="${(V)${(j:/:)parts[1,last]}}"
+  print -r -- "${name//\"/\\\"}"
+}
+
+# _app_builds_delete <root> <project> <kind> <build>...
+# Checks each build again, deletes it and records the result. Sets the
+# caller's `any` to 1 when a build was deleted without errors.
+_app_builds_delete() {
+  local root="$1" project="$2" kind="$3"; shift 3
+  local p size after one_rc rc=0 freed=0 deleted=0
+  for p in "$@"; do
+    if ! _app_build_safe "$root" "$p" || ! _app_build_old "$p"; then
+      printf '  %skept, changed since it was listed:%s %s\n' \
+        "$C_YELLOW" "$C_RESET" "${(V)p#$root/}"
+      log SKIP "category=app_builds project=\"$project\" reason=changed"
+      continue
+    fi
+    size="$(_app_build_size "$p")"
+    one_rc=0
+    if [[ "$kind" == archives ]]; then
+      run_cmd "delete archive" /bin/rm -rf -- "$p" || one_rc=$?
+    else
+      run_cmd "delete build file" /bin/rm -f -- "$p" || one_rc=$?
+    fi
+    after=0
+    [[ -e "$p" ]] && after="$(_app_build_size "$p")"
+    (( size > after )) && freed=$(( freed + size - after ))
+    if (( one_rc )); then
+      rc=$one_rc
+    else
+      deleted=$(( deleted + 1 ))
+    fi
+  done
+
+  if (( rc )); then
+    report_failed_cleanup "app_builds" "$rc" "$freed"
+  elif (( deleted )); then
+    TOTAL_FREED=$(( TOTAL_FREED + freed ))
+    any=1
+    printf '  %s→ cleaned, freed %s%s\n' "$C_GREEN" "$(human_size "$freed")" "$C_RESET"
+    log CLEAN "category=app_builds project=\"$project\" kind=$kind freed_bytes=$freed"
+  fi
+  return 0
+}
+
+category_app_builds() {
+  local root="$HOME/Documents/Projects"
+  local p project size mtime day note confirm_text
+  local i total=0 file_bytes archive_bytes any=0
+  # Parallel arrays, one entry per build.
+  local -a b_path=() b_project=() b_old=() b_size=() files=() archives=()
+  local -aU projects=()
+
+  if ! have git; then
+    log SKIP "category=app_builds reason=tool_not_installed"
+    return 0
+  fi
+  if [[ -L "$HOME/Documents" || -L "$root" ]]; then
+    log SKIP "category=app_builds reason=symlinked_root"
+    return 0
+  fi
+
+  if (( ! SCAN_ONLY )); then
+    section "App builds"
+    printf '  finished APK, AAB, IPA and xcarchive builds in ~/Documents/Projects\n'
+    printf '  %ssearching (this can take a minute)...%s\n' "$C_DIM" "$C_RESET"
+  fi
+
+  while IFS= read -r -d '' p; do
+    _app_build_safe "$root" "$p" || continue
+    if _app_build_old "$p"; then
+      size="$(_app_build_size "$p")"
+      total=$(( total + size ))
+      b_old+=(1)
+    elif (( SCAN_ONLY )); then
+      continue
+    else
+      size="$(_app_build_size "$p")"
+      b_old+=(0)
+    fi
+    b_path+=("$p")
+    b_size+=("$size")
+    if (( ! SCAN_ONLY )); then
+      project="$(_app_build_project "$root" "$p")" || project="unknown"
+      b_project+=("$project")
+      projects+=("$project")
+    fi
+  done < <(/usr/bin/find -P "$root" \
+    \( -type d \( -iname rnd -o -iname node_modules -o -iname Pods -o -iname vendor \
+       -o -iname DerivedData -o -iname intermediates -o -iname .git -o -iname .claude \
+       -o -iname .build -o -iname .cxx \) -prune \) \
+    -o \( -type d -iname '*.xcarchive' -prune -print0 \) \
+    -o \( -type f \( -iname '*.apk' -o -iname '*.aab' -o -iname '*.ipa' \) -print0 \) \
+    2>/dev/null)
+
+  if (( SCAN_ONLY )); then
+    if (( total > 0 )); then
+      printf '  %-36s %s%10s%s\n' "App builds" "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
+      SCAN_TOTAL=$(( SCAN_TOTAL + total ))
+      SCAN_COUNT=$(( SCAN_COUNT + 1 ))
+      log SCAN "category=app_builds bytes=$total"
+    fi
+    return 0
+  fi
+
+  if (( ${#b_path} == 0 )); then
+    printf '  %snone found, skipping%s\n' "$C_DIM" "$C_RESET"
+    log SKIP "category=app_builds reason=empty"
+    return 0
+  fi
+  printf '  Size: %s%s%s can be deleted; builds from the last 7 days are kept\n' \
+    "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
+  (( total > 0 )) || log SKIP "category=app_builds reason=empty"
+
+  # Sorted by name, so the prompts come in the same order on every run.
+  for project in "${(@o)projects}"; do
+    files=(); archives=(); file_bytes=0; archive_bytes=0
+    printf '\n  %s%s%s\n' "$C_BOLD" "$project" "$C_RESET"
+    for (( i = 1; i <= ${#b_path}; i++ )); do
+      [[ "${b_project[i]}" == "$project" ]] || continue
+      p="${b_path[i]}"
+      size="${b_size[i]}"
+      day="unknown date"
+      if mtime="$(_app_build_mtime "$p")"; then
+        day="$(/bin/date -r "$mtime" +%Y-%m-%d)" || day="unknown date"
+      fi
+      note=""
+      if (( ! b_old[i] )); then
+        note="  (kept: recent)"
+      elif [[ "${p:e:l}" == xcarchive ]]; then
+        archives+=("$p")
+        archive_bytes=$(( archive_bytes + size ))
+      else
+        files+=("$p")
+        file_bytes=$(( file_bytes + size ))
+      fi
+      printf '    %s  %10s  %s%s\n' "$day" "$(human_size "$size")" "${(V)p#$root/}" "$note"
+    done
+
+    if (( ${#files} )); then
+      # confirm_explicit: --yes must not delete builds.
+      if confirm_explicit "Delete ${#files} build file(s), $(human_size "$file_bytes"), from $project?"; then
+        _app_builds_delete "$root" "$project" files "${files[@]}"
+      else
+        log DECLINE "category=app_builds project=\"$project\" kind=files size_bytes=$file_bytes"
+      fi
+    fi
+
+    if (( ${#archives} )); then
+      printf '  %sWARNING: an xcarchive may hold the only symbols (dSYMs) for reading crash reports.%s\n' \
+        "$C_RED" "$C_RESET"
+      # Typed DELETE, required even under --yes.
+      printf '  %sType DELETE (all caps) to delete %d archive(s), %s, from %s:%s ' \
+        "$C_RED" "${#archives}" "$(human_size "$archive_bytes")" "$project" "$C_RESET"
+      confirm_text=""
+      read -r confirm_text || confirm_text=""
+      if [[ "$confirm_text" == "DELETE" ]]; then
+        _app_builds_delete "$root" "$project" archives "${archives[@]}"
+      else
+        printf '  kept (did not type DELETE)\n'
+        log DECLINE "category=app_builds project=\"$project\" kind=archives size_bytes=$archive_bytes"
+      fi
+    fi
+  done
+
+  if (( any )); then
+    CATEGORIES_CLEANED=$(( CATEGORIES_CLEANED + 1 ))
+  fi
+  return 0
+}
+
 # ── version audit ────────────────────────────────────────
 
 # Semver compare — echo -1/0/1 for a<b/a==b/a>b. Strips leading 'v'.
@@ -3214,7 +3596,7 @@ main() {
     printf '  %s(dry-run: nothing will be deleted)%s\n' "$C_YELLOW" "$C_RESET"
   fi
   if (( ASSUME_YES )); then
-    printf '  %s(--yes: prompts auto-accepted; Xcode Archives & iOS backups still double-prompt; sudo & npm upgrades still ask)%s\n' "$C_YELLOW" "$C_RESET"
+    printf '  %s(--yes: prompts auto-accepted; Xcode Archives & iOS backups still double-prompt; app builds, sudo & npm upgrades still ask)%s\n' "$C_YELLOW" "$C_RESET"
   fi
   if (( PREPARE_PNPM )); then
     printf '  %s(--prepare-for-pnpm: only npm/yarn caches across all Node versions will be touched)%s\n' "$C_YELLOW" "$C_RESET"
@@ -3271,6 +3653,7 @@ main() {
   run_cat "android_build" "mobile" category_android_build
   run_cat "android_studio_logs" "mobile" category_android_studio_logs
   run_cat "expo_metro" "mobile" category_expo_metro
+  run_cat "app_builds" "mobile" category_app_builds
 
   # Languages & Dev Tools
   run_cat "swiftpm" "dev" category_swiftpm
