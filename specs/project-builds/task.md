@@ -71,7 +71,7 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
 | E1 | `python3 -I specs/project-builds/smoke.py` | EXEC | VERIFIED | `evidence/d1-scenarios.log` | 36 passed, 0 failed |
-| E2 | `python3 -I specs/project-builds/mutants.py` | EXEC | VERIFIED | `evidence/d2-mutants.log` | 29 of 29 mutants killed |
+| E2 | `python3 -I specs/project-builds/mutants.py` | EXEC | VERIFIED | `evidence/d2-mutants.log` | 31 of 31 mutants killed |
 | E3 | `python3 -I specs/app-builds/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py` | EXEC | VERIFIED | `evidence/d3-existing.log` | all pass; one expected category count changed from 65 to 66 |
 | E4 | `zsh -n mac-cleaner.sh` | EXEC | VERIFIED | `evidence/d4-syntax.log` | exit 0 |
 | E5 | `./mac-cleaner.sh --scan --only project_builds` | EXEC | VERIFIED | `evidence/d5-scan.log` | exit 0, 2.31 GB, no ERROR |
@@ -85,11 +85,11 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 ## Criteria changes
 - No D row changed. O1 proposes a new command for D6.
 - R8 added after the second review: the rule was in Goal and spec condition 1, but had no row.
-- Spec condition 8 (a Swift `.build` with more than a debug build stays) was added after the approval to keep R5. It keeps more than the approval asked for. The user is told.
-- Not named in the approval: Android intermediates of release builds are deleted with the folder. The user is told.
+- Spec condition 8 (a Swift `.build` with more than a debug build stays) was added after the approval to keep R5. It keeps more than the approval asked for. To be named in the final message.
+- Not named in the approval: Android intermediates of release builds are deleted with the folder. To be named in the final message.
 
 ## Refute pass
 Refute pass: by independent · report: `evidence/refute.json` 
 
 ## Open items and blockers
-- [ ] O1 the command of D6 cannot exit with 0 in the evidence runner, because `yes` always ends with a broken pipe. E7 shows the same check without the pipe — needs: the user's acceptance of the command of E7 for D6.
+- [ ] O1 the command of D6 cannot exit with 0 in the evidence runner, because `yes` always ends with a broken pipe. E7 shows the same check without the pipe — needs: the user's acceptance of the command of E7 for D6. Its bar "no cleaned" means no "→ cleaned" result line; the introduction of the category contains the word.

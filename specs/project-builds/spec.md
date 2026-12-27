@@ -50,7 +50,8 @@ widened by other categories. All of these conditions must hold for every deleted
    left alone (assumption).
 8. A Swift `.build` holds only what Swift itself puts there for a debug build: its known
    files and folders, and no `.app`, `.xcarchive`, `.ipa`, `.dmg` or `.pkg` outside the
-   package copies. Swift keeps debug and release builds in the same folder, so a folder with
+   package copies. The package copies and the rest of `artifacts` (binary packages that Swift
+   downloads) are not inspected. Swift keeps debug and release builds in the same folder, so a folder with
    anything else, such as a release build, stays as a whole. (Added after the approval, to
    keep its rule that release builds and finished apps are left alone.)
 

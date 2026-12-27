@@ -62,6 +62,10 @@ MUTANTS = {
          "elif recent=\"$(/usr/bin/find -P \"$p\" -mmin -5 -print -quit 2>/dev/null || true)\" &&")]),
     "8 debug layout": ("swift_folders_with_more_than_a_debug_build_are_kept", [
         ('  _swift_debug_layout "$1" || return 0\n', "")]),
+    "8 folders, not files": ("swift_folders_with_more_than_a_debug_build_are_kept", [
+        ('  [[ -d "$dir" ]] || return 1\n', "")]),
+    "8 folders, not files, one level down": ("swift_folders_with_more_than_a_debug_build_are_kept", [
+        ('[[ -d "$dir/$name" ]] || return 1 ;;', ";;")]),
     "8 app": ("swift_folders_with_more_than_a_debug_build_are_kept", [("-iname '*.app' -o", "")]),
     "6 Swift exception only for Swift": ("scan_counts_swift_package_copies", [
         ('if [[ "${1:t}" == .build ]]; then own', "if true; then own")]),

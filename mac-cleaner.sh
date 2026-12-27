@@ -2608,17 +2608,19 @@ _project_build_unlisted() {
 # puts there for a debug build. Anything else, such as a release build, says no.
 _swift_debug_layout() {
   local dir="$1" part="${2:-top}" name=""
+  [[ -d "$dir" ]] || return 1
   for name in "$dir"/*(DN:t); do
     case "$part/$name" in
       top/index-build)                          _swift_debug_layout "$dir/$name" || return 1 ;;
       top/out)                                  _swift_debug_layout "$dir/$name" out || return 1 ;;
       out/Products)                             _swift_debug_layout "$dir/$name" products || return 1 ;;
       top/*-apple-*|top/*-linux-*)              _swift_debug_layout "$dir/$name" triple || return 1 ;;
-      top/debug|triple/debug|products/Debug|products/Debug-*) ;;
-      top/checkouts|top/repositories|top/artifacts) ;;
+      # Folders, not files with such a name: a release archive may be called like one.
+      top/debug|triple/debug|products/Debug|products/Debug-*|\
+      top/checkouts|top/repositories|top/artifacts|\
+      out/PCH|out/SDKExplicitPrecompiledModules|out/v[0-9]|out/*.noindex) [[ -d "$dir/$name" ]] || return 1 ;;
       top/.lock|top/.buildSystem_debug|top/CACHEDIR.TAG|top/build.db|top/manifest.pif) ;;
       top/debug.yaml|top/plugin-tools.yaml|top/workspace-state.json) ;;
-      out/PCH|out/SDKExplicitPrecompiledModules|out/v[0-9]|out/*.noindex) ;;
       */.DS_Store) ;;
       *) return 1 ;;
     esac
@@ -2633,8 +2635,8 @@ _project_build_holds_more() {
   [[ "${1:t}" == .build ]] || return 1
   _swift_debug_layout "$1" || return 0
   # A script may have packed an app next to the debug build.
-  found="$(cd -q -- "$1" && /usr/bin/find -P . "${SWIFT_PACKAGE_COPIES[@]}" -path ./artifacts -prune \
-    -o \( -iname '*.app' -o -iname '*.xcarchive' -o -iname '*.ipa' -o -iname '*.dmg' -o -iname '*.pkg' \) \
+  found="$(cd -q -- "$1" && /usr/bin/find -P . "${SWIFT_PACKAGE_COPIES[@]}" \
+    \( -iname '*.app' -o -iname '*.xcarchive' -o -iname '*.ipa' -o -iname '*.dmg' -o -iname '*.pkg' \) \
     -print -quit 2>/dev/null)" || return 0
   [[ -n "$found" ]]
 }

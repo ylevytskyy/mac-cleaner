@@ -393,6 +393,11 @@ def swift_folders_with_more_than_a_debug_build_are_kept(sb):
                  "out/Products/Release/tool", "out/Products/Release-iphoneos/lib.a", "out/Lib.xcframework/x",
                  "xcode/Build/Products/Release/tool", "Build/Products/Debug/tool", "index-build/x86_64-apple-macosx/release/x",
                  "MyApp-1.0.zip", "dist/tool.tar.gz", "MyApp.app/x",
+                 # Files where Swift has folders.
+                 "tool-arm64-apple-macosx.zip", "tool-aarch64-linux-gnu.tar.gz", "out", "index-build",
+                 "checkouts", "repositories", "artifacts", "out/Products", "out/PCH", "out/v5", "out/tool.noindex",
+                 "arm64-apple-macosx/debug", "out/Products/Debug-tool.zip",
+                 "artifacts/MyApp.app/x", "artifacts/MyApp-1.0.dmg",
                  "debug/MyApp.app/x", "out/Products/Debug/deep/My.xcarchive/x", "debug/My.ipa", "debug/My.dmg", "debug/My.pkg"):
         folder = sb.add(repo / f"m{len(kept)}", "swift")
         put(folder / name, 10)
