@@ -62,7 +62,7 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 ### Verify
 - [x] Security report lines recorded (`pipeline/security.md`)
 - [ ] Every criterion row points at an evidence row that ran its command
-- [ ] Refute pass walked this file row by row (`pipeline/task-file.md`)
+- [x] Refute pass walked this file row by row (`pipeline/task-file.md`)
 
 ### Close
 - [ ] `scripts/check-task.sh` on this file exits 0
