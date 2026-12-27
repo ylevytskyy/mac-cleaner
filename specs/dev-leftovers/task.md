@@ -67,19 +67,20 @@ Teach mac-cleaner.sh the leftovers that were deleted by hand, where its safety r
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
-| E1 | `python3 -I specs/dev-leftovers/smoke.py` | EXEC | VERIFIED | `evidence/smoke.log` | 810d17b |
-| E2 | `python3 -I specs/audit-fixes/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/editor-caches/smoke.py && python3 -I specs/app-builds/smoke.py` | EXEC | VERIFIED | `evidence/existing.log` | 810d17b |
-| E3 | `zsh -n mac-cleaner.sh` | EXEC | VERIFIED | `evidence/syntax.log` | 810d17b |
-| E4 | `./mac-cleaner.sh --dry-run --yes </dev/null` | EXEC | VERIFIED | `evidence/dry-run.log` | 810d17b |
-| E5 | `./mac-cleaner.sh --scan` | EXEC | VERIFIED | `evidence/scan.log` | 810d17b |
-| E6 | `python3 -I specs/dev-leftovers/mutants.py` | EXEC | VERIFIED | `evidence/mutants.log` | 810d17b |
-| E7 | `python3 -I specs/accuracy-speed/compare.py ee0c464` | EXEC | VERIFIED | `evidence/compare.log` | 810d17b |
-| E8 | `git diff --check cffff17 && bash /Users/lion/.claude/skills/security-review/scripts/security-check.sh --base cffff17` | EXEC | VERIFIED | `evidence/security.log` | 810d17b |
+| E1 | `python3 -I specs/dev-leftovers/smoke.py` | EXEC | VERIFIED | `evidence/smoke.log` | 96504be |
+| E2 | `python3 -I specs/audit-fixes/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/editor-caches/smoke.py && python3 -I specs/app-builds/smoke.py` | EXEC | VERIFIED | `evidence/existing.log` | 96504be |
+| E3 | `zsh -n mac-cleaner.sh` | EXEC | VERIFIED | `evidence/syntax.log` | 96504be |
+| E4 | `./mac-cleaner.sh --dry-run --yes </dev/null` | EXEC | VERIFIED | `evidence/dry-run.log` | 96504be |
+| E5 | `./mac-cleaner.sh --scan` | EXEC | VERIFIED | `evidence/scan.log` | 96504be |
+| E6 | `python3 -I specs/dev-leftovers/mutants.py` | EXEC | VERIFIED | `evidence/mutants.log` | 96504be |
+| E7 | `python3 -I specs/accuracy-speed/compare.py ee0c464` | EXEC | VERIFIED | `evidence/compare.log` | 96504be |
+| E8 | `git diff --check cffff17 && bash /Users/lion/.claude/skills/security-review/scripts/security-check.sh --base cffff17` | EXEC | VERIFIED | `evidence/security.log` | 96504be |
 
 Red runs before the code: `evidence/red-brew.log`, `red-pnpm.log`, `red-pnpm-running.log`,
 `red-coredevice.log`, `red-sim.log`, `red-paths.log`. The scenarios added after the simulator
 code are proven by E6: each safety condition removed makes its scenario fail.
-`evidence/red-pnpm-guard.log` is the red run for the first review's finding.
+`evidence/red-pnpm-guard.log` and `evidence/red-pnpm-ancestor.log` are the red runs for the findings
+of the first review and of the pull request review.
 
 On the real Mac D4 and D5 had little to show, because the manual cleanup came first. So the
 simulator reset was also run for real on a temporary simulator (`evidence/real-simulator.txt`):
