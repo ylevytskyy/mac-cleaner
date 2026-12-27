@@ -2588,31 +2588,54 @@ _project_build_no_repository() {
 # a file in it. _app_build_untracked asks only the nearest one, and git ignores the case
 # of ASCII letters only.
 _project_build_unlisted() {
+  local LC_ALL=en_US.UTF-8   # in the C locale (L) changes ASCII letters only
   local real="${1:A}" dir="${1:A:h}" prefix="" name=""
   while [[ "$dir" != / ]]; do
     if [[ -e "$dir/.git" ]]; then
       prefix="${(L)real#$dir/}/"
-      # The last line proves that git did not stop halfway.
+      # The end mark proves that git did not stop halfway. No path in git starts with /.
       while IFS= read -r -d '' name; do
-        [[ "$name" == complete: ]] && break
+        [[ "$name" == /end ]] && break
         [[ "${(L)name}" != "$prefix"* ]] || return 1
-      done < <(_app_build_git "$dir" ls-files -z && printf 'complete:\0')
-      [[ "$name" == complete: ]] || return 1
+      done < <(_app_build_git "$dir" ls-files -z && printf '/end\0')
+      [[ "$name" == /end ]] || return 1
     fi
     dir="${dir:h}"
   done
 }
 
-# _project_build_holds_release <build folder> — true if a Swift folder holds a release
-# build or an app, or if that cannot be checked. Rust and Android keep theirs elsewhere.
-_project_build_holds_release() {
+# _swift_debug_layout <folder> [part] — true if a folder holds only what Swift itself
+# puts there for a debug build. Anything else, such as a release build, says no.
+_swift_debug_layout() {
+  local dir="$1" part="${2:-top}" name=""
+  for name in "$dir"/*(DN:t); do
+    case "$part/$name" in
+      top/index-build)                          _swift_debug_layout "$dir/$name" || return 1 ;;
+      top/out)                                  _swift_debug_layout "$dir/$name" out || return 1 ;;
+      out/Products)                             _swift_debug_layout "$dir/$name" products || return 1 ;;
+      top/*-apple-*|top/*-linux-*)              _swift_debug_layout "$dir/$name" triple || return 1 ;;
+      top/debug|triple/debug|products/Debug|products/Debug-*) ;;
+      top/checkouts|top/repositories|top/artifacts) ;;
+      top/.lock|top/.buildSystem_debug|top/CACHEDIR.TAG|top/build.db|top/manifest.pif) ;;
+      top/debug.yaml|top/plugin-tools.yaml|top/workspace-state.json) ;;
+      out/PCH|out/SDKExplicitPrecompiledModules|out/v[0-9]|out/*.noindex) ;;
+      */.DS_Store) ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# _project_build_holds_more <build folder> — true if a Swift folder holds more than a
+# debug build, or if that cannot be checked. Swift keeps debug and release builds in one
+# folder; Rust and Android do not.
+_project_build_holds_more() {
   local found=""
   [[ "${1:t}" == .build ]] || return 1
-  found="$(cd -q -- "$1" && {
-    /usr/bin/find -P . -maxdepth 3 "${SWIFT_PACKAGE_COPIES[@]}" -iname release -print -quit &&
-    /usr/bin/find -P . "${SWIFT_PACKAGE_COPIES[@]}" \
-      \( -iname '*.app' -o -iname '*.xcarchive' -o -iname '*.ipa' \) -print -quit
-  } 2>/dev/null)" || return 0
+  _swift_debug_layout "$1" || return 0
+  # A script may have packed an app next to the debug build.
+  found="$(cd -q -- "$1" && /usr/bin/find -P . "${SWIFT_PACKAGE_COPIES[@]}" -path ./artifacts -prune \
+    -o \( -iname '*.app' -o -iname '*.xcarchive' -o -iname '*.ipa' -o -iname '*.dmg' -o -iname '*.pkg' \) \
+    -print -quit 2>/dev/null)" || return 0
   [[ -n "$found" ]]
 }
 
@@ -2634,7 +2657,7 @@ _project_build_safe() {
 }
 
 # _project_builds_busy <build folder>... — set the array reply to one entry per folder:
-# empty if it can go, or the reason to keep it: a release build inside, or in use. Open files, working directories
+# empty if it can go, or the reason to keep it: more than a debug build, or in use. Open files, working directories
 # and running programs all come from one lsof call. Without a list that can be
 # trusted, every folder counts as in use.
 _project_builds_busy() {
@@ -2666,8 +2689,8 @@ _project_builds_busy() {
     # lsof prints control characters and backslashes in its own way: no match, no proof.
     if (( ${#holders} != $# )) || [[ "$p" == *[^[:print:]]* || "$p" == *\\* ]]; then
       reply+=("cannot check if it is in use")
-    elif _project_build_holds_release "$p"; then
-      reply+=("holds a release build or an app")
+    elif _project_build_holds_more "$p"; then
+      reply+=("holds more than a debug build")
     elif [[ "${holders[i]}" == *com.apple.Virtualization* ]]; then
       reply+=("in use by Docker or another virtual machine")
     elif [[ "${holders[i]}" != free ]]; then
@@ -2699,7 +2722,7 @@ _project_builds_delete() {
     _project_builds_busy "$p"
     if [[ -n "${reply[1]}" ]]; then
       printf '  %skept, %s:%s %s\n' "$C_YELLOW" "${(V)reply[1]}" "$C_RESET" "${(V)p#$root/}"
-      [[ "${reply[1]}" == holds* ]] && reason=release_build || reason=in_use
+      [[ "${reply[1]}" == holds* ]] && reason=more_than_debug || reason=in_use
       log SKIP "category=project_builds project=\"$project\" reason=$reason"
       continue
     fi

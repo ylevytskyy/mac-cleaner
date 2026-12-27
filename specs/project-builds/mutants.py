@@ -42,9 +42,15 @@ MUTANTS = {
         ('  _project_build_unlisted "$p" || return 1\n', "")]),
     "5 every repository, any letter case": ("scan_ignores_files_tracked_under_another_name", [
         ('  _project_build_unlisted "$p" || return 1\n', "")]),
+    "5 letter case in the C locale": ("scan_ignores_files_tracked_under_another_name", [
+        ("  local LC_ALL=en_US.UTF-8   # in the C locale (L)", "  # (L)")]),
+    "5 end mark": ("scan_ignores_files_tracked_under_another_name", [
+        ('[[ "$name" == /end ]] && break', '[[ "$name" == /end || "$name" == complete: ]] && name=/end && break')]),
+    "4 last symlink check": ("a_symlink_swapped_in_after_the_safety_check_is_kept", [
+        ('if [[ "${p:A}" != "${root:A}/${p#$root/}" ]]; then', "if false; then")]),
     "5 error from git": ("scan_ignores_folders_git_cannot_vouch_for", [
         ('  _app_build_untracked "$p" || return 1\n', ""),
-        ('[[ "$name" == complete: ]] || return 1', ":")]),
+        ('[[ "$name" == /end ]] || return 1', ":")]),
     "5 missing git": ("missing_git_skips_the_category", [("if ! have git; then", "if false; then")]),
     "6 repository inside": ("scan_ignores_a_folder_with_a_repository_inside", [
         ('  _project_build_no_repository "$p"\n', "")]),
@@ -54,9 +60,9 @@ MUTANTS = {
         ("-print -quit 2>/dev/null)\" || return 1", "-print -quit 2>/dev/null)\" || true"),
         ("elif ! recent=\"$(/usr/bin/find -P \"$p\" -mmin -5 -print -quit 2>/dev/null)\" ||",
          "elif recent=\"$(/usr/bin/find -P \"$p\" -mmin -5 -print -quit 2>/dev/null || true)\" &&")]),
-    "8 release build": ("swift_release_builds_and_apps_are_kept", [
-        ("-iname release -print", "-iname nothing -print")]),
-    "8 app": ("swift_release_builds_and_apps_are_kept", [("-iname '*.app' -o", "")]),
+    "8 debug layout": ("swift_folders_with_more_than_a_debug_build_are_kept", [
+        ('  _swift_debug_layout "$1" || return 0\n', "")]),
+    "8 app": ("swift_folders_with_more_than_a_debug_build_are_kept", [("-iname '*.app' -o", "")]),
     "6 Swift exception only for Swift": ("scan_counts_swift_package_copies", [
         ('if [[ "${1:t}" == .build ]]; then own', "if true; then own")]),
     "7 open files": ("folders_in_use_are_kept", [

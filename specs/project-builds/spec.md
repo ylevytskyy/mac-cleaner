@@ -1,7 +1,7 @@
 # Build folders in project folders
 
 Status: approved by the user on 2026-12-27 (the fifth safety exception, the four folder
-kinds and the rules below). Points marked "assumption" were decided during the build.
+kinds and the rules below). Points marked "assumption" or "added" were decided during the build.
 
 ## Goal
 
@@ -48,9 +48,11 @@ widened by other categories. All of these conditions must hold for every deleted
 7. The folder is not in use. If open files cannot be listed, or the folder's name holds a
    character that `lsof` prints differently (a control character or a backslash), it is
    left alone (assumption).
-8. A Swift `.build` holds no release build (a folder named `release` at most three levels
-   down) and no `.app`, `.xcarchive` or `.ipa`. Swift keeps debug and release builds in the
-   same folder, so such a folder stays as a whole.
+8. A Swift `.build` holds only what Swift itself puts there for a debug build: its known
+   files and folders, and no `.app`, `.xcarchive`, `.ipa`, `.dmg` or `.pkg` outside the
+   package copies. Swift keeps debug and release builds in the same folder, so a folder with
+   anything else, such as a release build, stays as a whole. (Added after the approval, to
+   keep its rule that release builds and finished apps are left alone.)
 
 All conditions are checked when the folder is found and again before it is deleted. The
 in-use check comes last. A program that opens the folder in the moment between that check
@@ -63,7 +65,7 @@ There is no age limit: projects built every day would never qualify.
 ## Confirmation
 
 - Each project lists the size and path of every build folder before its prompt. A folder in
-  use, or with a release build, is listed as kept, with the reason. A virtual machine is named as
+  use, or with more than a debug build, is listed as kept, with the reason. A virtual machine is named as
   "Docker or another virtual machine": it holds the files of every folder that a container
   shares.
 - One y/N prompt per project. `--yes` does not skip it, and end of input declines.
@@ -84,7 +86,8 @@ None.
 ## Deliberately does NOT do
 
 - Delete finished apps, `build/outputs`, release mappings, `target/release` or Swift release
-  builds. Android intermediates of release builds are deleted.
+  builds. Android intermediates of release builds are deleted: the
+  approved folder holds debug and release ones together (assumption, not named in the approval).
 - Delete emulators, simulators or `node_modules`.
 - Delete Xcode build folders with a custom name or Rust test variants: they have no standard
   name, and one held a token file.
