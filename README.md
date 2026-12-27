@@ -22,6 +22,7 @@ No daemons, no config, no dependencies beyond the tools whose caches it cleans.
 | Gradle | `~/.gradle/caches` *(stops the Gradle/Kotlin daemons first to avoid lock-induced partial deletes)* |
 | Android build cache | `~/.android/build-cache` |
 | App builds | Finished `.apk`, `.aab`, `.ipa` and `.xcarchive` builds in known output folders inside `~/Documents/Projects` *(asks once per project; xcarchives require typing `DELETE`; `--yes` skips neither; builds from the last 7 days are kept)* |
+| Project build folders | Rust `target/debug`, Android `build/intermediates` and `.cxx`, Swift `.build` and `Pods` inside `~/Documents/Projects`, each only next to its project file *(asks once per project; `--yes` does not skip that; folders in use are kept)* |
 | Expo / Metro | `~/.expo/cache`, `/tmp/metro-*`, `/tmp/haste-map-*`, `/tmp/react-*` |
 | pip cache | `pip3 cache purge` (or `pip cache purge`) |
 | Python toolchain extras | `~/.cache/pre-commit`, `~/Library/Caches/pypoetry`, `~/.cache/pypoetry` (and `~/Library/Caches/pip` when pip itself is gone) |
@@ -140,9 +141,10 @@ At the end you get a summary: total bytes freed, number of categories cleaned, a
 
 ## Safety
 
-- **Nothing is deleted without an explicit prompt.** `--yes` skips the y/N, but the Xcode Archives **and iOS device backups** prompts always require typing the literal string `DELETE`. `--yes` never answers the app builds prompts.
+- **Nothing is deleted without an explicit prompt.** `--yes` skips the y/N, but the Xcode Archives **and iOS device backups** prompts always require typing the literal string `DELETE`. `--yes` never answers the app builds and project build folders prompts.
 - **iOS device backups are the only user-data category.** They are guarded with a per-backup listing plus the typed-`DELETE` confirm; apart from app builds, every other category deletes only regenerable caches.
 - **App builds may not be reproducible exactly.** Only files in an allowlist of output folders are offered, such as `builds/`, `build/outputs/` and `app/release/`. Anything tracked by git, outside a git repository, reached through a symlink or inside an `rnd` folder is left alone. Each build is checked again right before it is deleted. An xcarchive may hold the only symbols for reading crash reports, so deleting one requires typing `DELETE`. Full rules: [`specs/app-builds/spec.md`](specs/app-builds/spec.md). Preview: `./mac-cleaner.sh --dry-run --only app_builds`.
+- **Project build folders are rebuilt by the project's own tools,** but the next build is slow, and CocoaPods projects need `pod install` first. Release builds, finished apps and mappings are not touched. A folder is left alone if anything in it is tracked by git, if it holds a git repository of its own, or if a running program has it open or changed it in the last 5 minutes. While Docker runs, that includes folders it has open. Each folder is checked again right before it is deleted. Full rules: [`specs/project-builds/spec.md`](specs/project-builds/spec.md). Preview: `./mac-cleaner.sh --dry-run --only project_builds`.
 - **`sudo` is used in exactly one place** — the opt-in System maintenance step (`purge` / `mdutil`), which reclaims no disk and is excluded from the freed total. Everything else runs as your user.
 - `--dry-run` prints every command it *would* run, deletes nothing (including the `sudo` maintenance commands).
 - **Graceful abort:** `Ctrl-C`, a closed terminal and `kill` are all caught: the script prints what was freed so far and leaves an `ABORT` line in the log.
