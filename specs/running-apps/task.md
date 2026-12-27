@@ -1,0 +1,11 @@
+# Task: running-apps — Status: done — Template: short
+- Goal: "yes, check and fix the Claude Code cache step"; in: `mac-cleaner.sh` (every check for a running app now goes through `runs`), the `pgrep` stand-ins of the older tests; out: which files a category deletes, prompts, flags; changes: an app that started the cleaner is not noticed, so its files in use are deleted → it counts as running and they are kept; keeps: apps that did not start the cleaner are detected as before, and without such an app the files are deleted; design: none
+- D1: Claude Code keeps its shell snapshots and Cursor its caches when the cleaner was started from them · check: `python3 -I specs/running-apps/smoke.py` · bar: 3 passed, 0 failed · evidence: E1
+- D2: what is kept still works · check: `python3 -I specs/audit-fixes/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/editor-caches/smoke.py && python3 -I specs/app-builds/smoke.py && python3 -I specs/dev-leftovers/smoke.py && python3 -I specs/dev-leftovers/mutants.py` · bar: exit 0 · evidence: E2
+- Red: `python3 -I specs/running-apps/smoke.py` → `evidence/red.log`, recorded with specs/running-apps/smoke.py
+- E1: `python3 -I specs/running-apps/smoke.py` → EXEC VERIFIED → `evidence/green.log`
+- E2: `python3 -I specs/audit-fixes/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/editor-caches/smoke.py && python3 -I specs/app-builds/smoke.py && python3 -I specs/dev-leftovers/smoke.py && python3 -I specs/dev-leftovers/mutants.py` → EXEC VERIFIED → `evidence/existing.log`
+- Cause: macOS `pgrep` leaves out its own ancestors unless it gets `-a` (`man pgrep`). Confirmed by the red run: the same scenarios pass once `-a` is added.
+- Security: secrets PASS, permissions PASS, dependencies SKIP (none changed), network SKIP (no network call); no access rule or untrusted input is touched
+- Note: this file was opened after the code was written, so the criteria were locked late; the red run was recorded before the fix
+- Open: none
