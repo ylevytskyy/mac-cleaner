@@ -105,7 +105,7 @@ Single zsh file, ~300–400 lines, sections in this order:
 ## Safety guarantees
 
 - `set -euo pipefail` — fail fast on any command error, undefined var, or failed pipe stage.
-- **No dynamic path construction.** Every deletion target is either (a) a hardcoded absolute path, (b) the output of a known tool command (`brew cleanup`, `npm cache clean`). No `rm -rf "$foo/$bar"` where either var is user-influenced.
+- **No dynamic path construction.** Every deletion target is either (a) a hardcoded absolute path, (b) the output of a known tool command (`brew cleanup`, `npm cache clean`). No `rm -rf "$foo/$bar"` where either var is user-influenced. Later specs add six narrow exceptions; `AGENTS.md` lists them all.
 - **Xcode Archives** — double-prompted: standard y/N, then a second explicit "⚠ These are your App Store submissions. Type 'DELETE' to confirm:" requiring the literal string `DELETE` (case-sensitive). Anything else aborts this category.
 - **Currently-running apps** — not a concern here because we dropped the generic `~/Library/Caches` sweep. Tool caches like CocoaPods/Gradle are regenerated; if a build is in flight the worst case is that build restarts.
 - **Dry-run** — `run_cmd` prints the command prefixed with `[dry-run]` and skips execution. Size-before is still computed so user sees the potential savings.

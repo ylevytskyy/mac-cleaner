@@ -603,7 +603,7 @@ def list_and_filters_share_one_registry(sb):
     keys = [r[0] for r in rows]
     used = {g for r in rows for g in r[1].split(",")}
     described = {l.split()[0] for l in groups.splitlines() if l.strip()}
-    expect(len(keys) == len(set(keys)) == 67, f"{len(keys)} keys", out)
+    expect(len(keys) == len(set(keys)) == 68, f"{len(keys)} keys", out)
     expect(used == described, f"groups differ: {used ^ described}", out)
     for name in keys + sorted(described):
         others = ",".join(k for k in keys if k != name)

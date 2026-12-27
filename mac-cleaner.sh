@@ -73,7 +73,8 @@ Flags:
   --list              List all available category keys and groups, then exit.
   --dry-run           Show what would be deleted without deleting. Still prompts.
   --yes, -y           Skip y/N prompts (Xcode Archives & iOS backups still double-prompt;
-                      app builds, simulator data, sudo maintenance and npm global upgrades always ask).
+                      app builds, project build folders, simulator data, sudo maintenance and
+                      npm global upgrades always ask).
   --prepare-for-pnpm  Clean only npm/yarn caches across nvm + brew Node versions; skip everything else.
   --include-volumes   Also prune Docker/Podman named volumes (DESTROYS DATA). Off by default.
   --help, -h          This message.
@@ -126,6 +127,7 @@ typeset -a CATEGORIES=(
   "expo_metro|mobile|category_expo_metro|Expo and Metro bundler caches"
   "app_builds|mobile|category_app_builds|App builds in ~/Documents/Projects (always asks)"
   # Languages & dev tools
+  "project_builds|dev|category_project_builds|Build folders in ~/Documents/Projects (always asks)"
   "swiftpm|dev|category_swiftpm|Swift Package Manager cache"
   "clangd|dev|category_clangd_index|clangd index"
   "ccache|dev|category_ccache|ccache compiler cache"
@@ -1092,7 +1094,7 @@ category_trash() {
 
 # category_app_caches — deletes immediate children of ~/Library/Caches, except the
 # names on the denylist and anything in Google/ other than AndroidStudio* and Chrome.
-# One of the four allowed exceptions to the "no dynamic rm -rf" rule (AGENTS.md):
+# One of the six allowed exceptions to the "no dynamic rm -rf" rule (AGENTS.md):
 #   - Parent is hardcoded ($HOME/Library/Caches)
 #   - Iteration is over immediate children only (no ** recursion)
 #   - Every candidate is checked against a hardcoded denylist first
@@ -2235,7 +2237,7 @@ category_macos_installers() {
 
 # ── app builds in project folders ────────────────────────
 #
-# Fourth and last exception to safety rule 1. Every condition is listed in
+# Fourth exception to safety rule 1. Every condition is listed in
 # specs/app-builds/spec.md § Safety rule exception. The search root is
 # hardcoded, output locations are an allowlist, and each path is checked again
 # right before it is deleted.
@@ -2357,7 +2359,7 @@ _app_build_old() {
   (( now - mtime >= 7 * 86400 ))
 }
 
-# _app_build_project <root> <build> — print the project name used for grouping,
+# _app_build_project <root> <build> [location check] — print the project name used for grouping,
 # with control characters and quotes escaped so it is safe to show and log.
 # Uses print -r because echo would turn the escapes back into raw characters.
 _app_build_project() {
@@ -2371,7 +2373,7 @@ _app_build_project() {
   fi
   # The repository is the search root or above it: use up to two folders,
   # stopping before the output location.
-  _app_build_location_ok "$rel" || return 1
+  "${3:-_app_build_location_ok}" "$rel" || return 1
   local last=$(( REPLY - 1 ))
   (( last > 2 )) && last=2
   local -a parts=("${(@s:/:)rel}")
@@ -2408,18 +2410,13 @@ _app_builds_delete() {
   finish_cleanup "app_builds project=\"$project\" kind=$kind" "$rc" "$before" "$after"
 }
 
-# _app_builds_find <root> — print possible builds, separated by NUL. Walking the
-# tree is what takes the time, so several find processes share it.
-_app_builds_find() {
-  local root="$1" dir fd name
-  local -a dirs=() slice=() fds=() skip=()
+# _projects_find <root> <find expression>... — run find on every folder at the second
+# level below the root. Walking the tree is what takes the time, so several find
+# processes share it. The expression must end with what it prints, separated by NUL.
+_projects_find() {
+  local root="$1" dir fd name; shift
+  local -a dirs=() slice=() fds=()
   local -i workers=8 w=0 i=0
-  for name in "${APP_BUILD_EXCLUDED[@]}"; do
-    skip+=(-o -iname "$name")
-  done
-  shift skip   # drop the first -o
-  # A build is at least three levels below the root (_app_build_location_ok), so
-  # starting from the second level misses nothing.
   for dir in "$root"/*(/DN); do
     name="${dir:t:l}"
     [[ "$name" == *.xcarchive ]] || (( ${APP_BUILD_EXCLUDED[(Ie)$name]} )) || dirs+=("$dir"/*(/DN))
@@ -2427,17 +2424,30 @@ _app_builds_find() {
   for (( w = 1; w <= workers && w <= ${#dirs}; w++ )); do
     slice=()
     for (( i = w; i <= ${#dirs}; i += workers )); do slice+=("${dirs[i]}"); done
-    exec {fd}< <(/usr/bin/find -P "${slice[@]}" \
-      \( -type d \( "${skip[@]}" \) -prune \) \
-      -o \( -type d -iname '*.xcarchive' -prune -print0 \) \
-      -o \( -type f \( -iname '*.apk' -o -iname '*.aab' -o -iname '*.ipa' \) -print0 \) \
-      2>/dev/null)
+    exec {fd}< <(/usr/bin/find -P "${slice[@]}" "$@" 2>/dev/null)
     fds+=("$fd")
   done
   for fd in "${fds[@]}"; do
     /bin/cat <&"$fd"
     exec {fd}<&-
   done
+}
+
+# find expression for the excluded folders: -iname a -o -iname b ...
+typeset -a APP_BUILD_EXCLUDED_FIND=()
+() {
+  local name
+  for name in "${APP_BUILD_EXCLUDED[@]}"; do APP_BUILD_EXCLUDED_FIND+=(-o -iname "$name"); done
+  shift APP_BUILD_EXCLUDED_FIND   # drop the first -o
+}
+
+# _app_builds_find <root> — print possible builds. A build is at least three levels
+# below the root (_app_build_location_ok), so starting from the second misses nothing.
+_app_builds_find() {
+  _projects_find "$1" \
+    \( -type d \( "${APP_BUILD_EXCLUDED_FIND[@]}" \) -prune \) \
+    -o \( -type d -iname '*.xcarchive' -prune -print0 \) \
+    -o \( -type f \( -iname '*.apk' -o -iname '*.aab' -o -iname '*.ipa' \) -print0 \)
 }
 
 category_app_builds() {
@@ -2546,6 +2556,321 @@ category_app_builds() {
         printf '  kept (did not type DELETE)\n'
         log DECLINE "category=app_builds project=\"$project\" kind=archives size_bytes=$archive_bytes"
       fi
+    fi
+  done
+
+  count_as_one_category "$cleaned" "$dry"
+}
+
+# ── build folders in project folders ─────────────────────
+#
+# Sixth exception to safety rule 1. Every condition is listed in
+# specs/project-builds/spec.md § Safety rule exception. Only build folders that the
+# project's own tools recreate, next to the file that proves what they are. Each one
+# is checked again right before it is deleted. Git checks and the search are shared
+# with app_builds.
+
+# _project_build_location_ok <path relative to the search root>
+# Pure path check: one of the four kinds, below no excluded folder. Sets REPLY to
+# the index of the first folder of the location, as _app_build_location_ok does.
+_project_build_location_ok() {
+  local part start=0
+  local -a parts=("${(@s:/:)1}")
+  local n=${#parts}
+  (( n >= 2 )) || return 1
+  case "${parts[n]}" in
+    .cxx|.build|Pods) start=$n ;;
+    debug)         [[ "${parts[n-1]}" == target ]] && start=$(( n - 1 )) ;;
+    intermediates) [[ "${parts[n-1]}" == build ]] && start=$(( n - 1 )) ;;
+  esac
+  # The folder must belong to a folder below the root.
+  (( start >= 2 )) || return 1
+  for part in "${parts[@][1,start-1]}"; do
+    (( ! ${APP_BUILD_EXCLUDED[(Ie)${part:l}]} )) || return 1
+  done
+  REPLY=$start
+}
+
+# _project_build_marked <build folder> — true if the file that proves its kind is there
+_project_build_marked() {
+  local file dir="${1:h}"
+  local -a markers=()
+  case "${1:t}" in
+    debug)         dir="${dir:h}"; markers=(Cargo.toml) ;;
+    intermediates) dir="${dir:h}"; markers=(build.gradle build.gradle.kts) ;;
+    .cxx)          markers=(build.gradle build.gradle.kts) ;;
+    .build)        markers=(Package.swift) ;;
+    Pods)          markers=(Podfile.lock) ;;
+  esac
+  for file in "${markers[@]}"; do
+    [[ -f "$dir/$file" && ! -L "$dir/$file" ]] && return 0
+  done
+  return 1
+}
+
+# Swift keeps its own copies of packages, with their history, in these folders.
+typeset -a SWIFT_PACKAGE_COPIES=(\( -path ./checkouts -o -path ./repositories
+  -o -path ./index-build/checkouts -o -path ./index-build/repositories \) -prune -o)
+
+# _project_build_no_repository <build folder> — true if no git repository is inside.
+# A bare repository has no .git: it is a folder with HEAD, objects and refs.
+_project_build_no_repository() {
+  local nested=""
+  local -a own=()
+  if [[ "${1:t}" == .build ]]; then own=("${SWIFT_PACKAGE_COPIES[@]}"); fi
+  nested="$(cd -q -- "$1" && /usr/bin/find -P . "${own[@]}" \( -iname .git \
+    -o -type f -name HEAD -execdir /bin/test -d objects -a -d refs \; \) -print -quit 2>/dev/null)" || return 1
+  [[ -z "$nested" ]]
+}
+
+# _project_build_unlisted <build folder> — true if no repository above the folder tracks
+# a file in it. _app_build_untracked asks only the nearest one, and git ignores the case
+# of ASCII letters only.
+_project_build_unlisted() {
+  local LC_ALL=en_US.UTF-8   # in the C locale (L) changes ASCII letters only
+  local real="${1:A}" dir="${1:A:h}" prefix="" name=""
+  while [[ "$dir" != / ]]; do
+    if [[ -e "$dir/.git" ]]; then
+      prefix="${(L)real#$dir/}/"
+      # The end mark proves that git did not stop halfway. No path in git starts with /.
+      while IFS= read -r -d '' name; do
+        [[ "$name" == /end ]] && break
+        [[ "${(L)name}" != "$prefix"* ]] || return 1
+      done < <(_app_build_git "$dir" ls-files -z && printf '/end\0')
+      [[ "$name" == /end ]] || return 1
+    fi
+    dir="${dir:h}"
+  done
+}
+
+# _swift_debug_layout <folder> [part] — true if a folder holds only what Swift itself
+# puts there for a debug build. Anything else, such as a release build, says no.
+_swift_debug_layout() {
+  local dir="$1" part="${2:-top}" name=""
+  [[ -d "$dir" ]] || return 1
+  for name in "$dir"/*(DN:t); do
+    case "$part/$name" in
+      top/index-build)                          _swift_debug_layout "$dir/$name" || return 1 ;;
+      top/out)                                  _swift_debug_layout "$dir/$name" out || return 1 ;;
+      out/Products)                             _swift_debug_layout "$dir/$name" products || return 1 ;;
+      top/*-apple-*|top/*-linux-*)              _swift_debug_layout "$dir/$name" triple || return 1 ;;
+      # Folders, not files with such a name: a release archive may be called like one.
+      top/debug|triple/debug|products/Debug|products/Debug-*|\
+      top/checkouts|top/repositories|top/artifacts|\
+      out/PCH|out/SDKExplicitPrecompiledModules|out/v[0-9]|out/*.noindex) [[ -d "$dir/$name" ]] || return 1 ;;
+      top/.lock|top/.buildSystem_debug|top/CACHEDIR.TAG|top/build.db|top/manifest.pif) ;;
+      top/debug.yaml|top/plugin-tools.yaml|top/workspace-state.json) ;;
+      */.DS_Store) ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# _project_build_holds_more <build folder> — true if a Swift folder holds more than a
+# debug build, or if that cannot be checked. Swift keeps debug and release builds in one
+# folder; Rust and Android do not.
+_project_build_holds_more() {
+  local found=""
+  [[ "${1:t}" == .build ]] || return 1
+  _swift_debug_layout "$1" || return 0
+  # A script may have packed an app next to the debug build.
+  found="$(cd -q -- "$1" && /usr/bin/find -P . "${SWIFT_PACKAGE_COPIES[@]}" \
+    \( -iname '*.app' -o -iname '*.xcarchive' -o -iname '*.ipa' -o -iname '*.dmg' -o -iname '*.pkg' \) \
+    -print -quit 2>/dev/null)" || return 0
+  [[ -n "$found" ]]
+}
+
+# _project_build_safe <root> <build folder> — true only if every condition except "in
+# use" holds. Anything that cannot be confirmed counts as unsafe.
+_project_build_safe() {
+  local root="$1" p="$2" REPLY=""
+  local rel="${p#$root/}"
+  [[ "$p" == "$root/$rel" ]] || return 1
+  [[ ! -L "$HOME/Documents" && ! -L "$root" ]] || return 1
+  _project_build_location_ok "$rel" || return 1
+  [[ -d "$p" && ! -L "$p" ]] || return 1
+  # Fails if any folder between the root and the build folder is a symlink.
+  [[ "${p:A}" == "${root:A}/$rel" ]] || return 1
+  _project_build_marked "$p" || return 1
+  _app_build_untracked "$p" || return 1
+  _project_build_unlisted "$p" || return 1
+  _project_build_no_repository "$p"
+}
+
+# _project_builds_busy <build folder>... — set the array reply to one entry per folder:
+# empty if it can go, or the reason to keep it: more than a debug build, or in use. Open files, working directories
+# and running programs all come from one lsof call. Without a list that can be
+# trusted, every folder counts as in use.
+_project_builds_busy() {
+  local -x LC_ALL=en_US.UTF-8   # lsof prints other letters as codes in the C locale
+  local p="" recent=""
+  local -i i=0
+  local -a real=("${@:A}") holders=()
+  # lsof reports errors of single files through its exit code, so that proves nothing.
+  # The list is good if this shell is in it. awk looks up every folder above each path.
+  holders=("${(@f)$(LC_ALL=C /usr/bin/awk -v me="p$$" '
+    BEGIN { for (i = 1; i < ARGC; i++) folder[tolower(ARGV[i])] = i; n = ARGC - 1; ARGC = 1 }
+    $0 == me { seen = 1 }
+    /^c/ { name = substr($0, 2) }
+    /^n\// {
+      path = tolower(substr($0, 2))
+      while (path != "") {
+        if ((path in folder) && !(folder[path] in user)) user[folder[path]] = name
+        sub(/\/[^\/]*$/, "", path)
+      }
+    }
+    END {
+      if (!seen) exit 1
+      for (i = 1; i <= n; i++) print ((i in user) ? "in use by " user[i] : "free")
+    }' "${real[@]}" < <(PATH="$PATH:/usr/sbin" lsof +c 0 -w -nP -Fpcn 2>/dev/null))}") || holders=()
+
+  reply=()
+  for (( i = 1; i <= $#; i++ )); do
+    p="${real[i]}"
+    # lsof prints backslashes and what the system library calls unprintable in its own
+    # way: no match, no proof. =~ asks that library, but fails on bytes that are not text;
+    # [:print:] of zsh catches those, but lets 128 characters through.
+    if (( ${#holders} != $# )) || [[ "$p" == *[^[:print:]]* || "$p" =~ '[^[:print:]]' || "$p" == *\\* ]]; then
+      reply+=("cannot check if it is in use")
+    elif _project_build_holds_more "$p"; then
+      reply+=("holds more than a debug build")
+    elif [[ "${holders[i]}" == *com.apple.Virtualization* ]]; then
+      reply+=("in use by Docker or another virtual machine")
+    elif [[ "${holders[i]}" != free ]]; then
+      reply+=("${holders[i]}")
+    # Between two steps a build tool may have nothing open.
+    elif ! recent="$(/usr/bin/find -P "$p" -mmin -5 -print -quit 2>/dev/null)" || [[ -n "$recent" ]]; then
+      reply+=("changed in the last 5 minutes")
+    else
+      reply+=("")
+    fi
+  done
+}
+
+# _project_builds_delete <root> <project> <build folder>...
+# Checks each folder again, deletes it and records the result.
+_project_builds_delete() {
+  local root="$1" project="$2"; shift 2
+  local p one_rc size reason rc=0 before=0 after=0 tried=0
+  local -a reply=()
+  for p in "$@"; do
+    du_safe "$p"
+    size=$REPLY
+    if ! _project_build_safe "$root" "$p"; then
+      printf '  %skept, changed since it was listed:%s %s\n' "$C_YELLOW" "$C_RESET" "${(V)p#$root/}"
+      log SKIP "category=project_builds project=\"$project\" reason=changed"
+      continue
+    fi
+    # After the slow checks: a program may have started to use the folder meanwhile.
+    _project_builds_busy "$p"
+    if [[ -n "${reply[1]}" ]]; then
+      printf '  %skept, %s:%s %s\n' "$C_YELLOW" "${(V)reply[1]}" "$C_RESET" "${(V)p#$root/}"
+      [[ "${reply[1]}" == holds* ]] && reason=more_than_debug || reason=in_use
+      log SKIP "category=project_builds project=\"$project\" reason=$reason"
+      continue
+    fi
+    # Once more, because it takes no time: a symlink on the way would lead elsewhere.
+    if [[ "${p:A}" != "${root:A}/${p#$root/}" ]]; then
+      printf '  %skept, changed since it was listed:%s %s\n' "$C_YELLOW" "$C_RESET" "${(V)p#$root/}"
+      log SKIP "category=project_builds project=\"$project\" reason=changed"
+      continue
+    fi
+    tried=1
+    before=$(( before + size ))
+    one_rc=0
+    run_cmd "delete build folder" /bin/rm -rf -- "$p" || one_rc=$?
+    (( one_rc )) && rc=$one_rc
+    du_safe "$p"
+    after=$(( after + REPLY ))
+  done
+  (( tried )) || return 0
+  finish_cleanup "project_builds project=\"$project\"" "$rc" "$before" "$after"
+}
+
+# _project_builds_find <root> — print possible build folders, separated by NUL
+_project_builds_find() {
+  _projects_find "$1" \
+    \( -type d \( -name Pods -o -name .build -o -name .cxx -o -path '*/target/debug' \
+      -o -path '*/build/intermediates' \) -prune -print0 \) \
+    -o \( -type d \( "${APP_BUILD_EXCLUDED_FIND[@]}" \) -prune \)
+}
+
+category_project_builds() {
+  local root="$HOME/Documents/Projects"
+  local p project note bytes
+  local i total=0 cleaned=$CATEGORIES_CLEANED dry=$DRY_COUNT
+  # Parallel arrays, one entry per build folder. b_note: why it is kept, or empty.
+  local -a b_path=() b_project=() b_size=() b_note=() chosen=() reply=()
+  local -aU projects=()
+
+  if ! have git; then
+    log SKIP "category=project_builds reason=tool_not_installed"
+    return 0
+  fi
+  if [[ -L "$HOME/Documents" || -L "$root" ]]; then
+    log SKIP "category=project_builds reason=symlinked_root"
+    return 0
+  fi
+
+  if (( ! SCAN_ONLY )); then
+    section "Project build folders"
+    printf '  Rust target/debug, Android intermediates and .cxx, Swift .build and Pods in ~/Documents/Projects\n'
+    printf '  the next build of a cleaned project is slow; CocoaPods projects need "pod install" first\n'
+    printf '  %ssearching (this can take a minute)...%s\n' "$C_DIM" "$C_RESET"
+  fi
+
+  while IFS= read -r -d '' p; do
+    _project_build_safe "$root" "$p" && b_path+=("$p")
+  done < <(_project_builds_find "$root")
+
+  if (( ${#b_path} )); then
+    _project_builds_busy "${b_path[@]}"
+    b_note=("${reply[@]}")
+  fi
+  for (( i = 1; i <= ${#b_path}; i++ )); do
+    du_safe "${b_path[i]}"
+    b_size+=("$REPLY")
+    [[ -n "${b_note[i]}" ]] || total=$(( total + REPLY ))
+  done
+  if (( SCAN_ONLY )); then
+    scan_row "Project build folders" project_builds "$total"
+    return 0
+  fi
+
+  if (( ${#b_path} == 0 )); then
+    printf '  %snone found, skipping%s\n' "$C_DIM" "$C_RESET"
+    log SKIP "category=project_builds reason=empty"
+    return 0
+  fi
+  for p in "${b_path[@]}"; do
+    project="$(_app_build_project "$root" "$p" _project_build_location_ok)" || project="unknown"
+    b_project+=("$project")
+    projects+=("$project")
+  done
+  printf '  Size: %s%s%s can be deleted; folders in use and release builds are kept\n' \
+    "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
+  (( total > 0 )) || log SKIP "category=project_builds reason=empty"
+
+  # Sorted by name, so the prompts come in the same order on every run.
+  for project in "${(@o)projects}"; do
+    chosen=(); bytes=0
+    printf '\n  %s%s%s\n' "$C_BOLD" "$project" "$C_RESET"
+    for (( i = 1; i <= ${#b_path}; i++ )); do
+      [[ "${b_project[i]}" == "$project" ]] || continue
+      note="${b_note[i]}"
+      if [[ -z "$note" ]]; then
+        chosen+=("${b_path[i]}")
+        bytes=$(( bytes + b_size[i] ))
+      fi
+      printf '    %10s  %s%s\n' "$(human_size "${b_size[i]}")" "${(V)b_path[i]#$root/}" \
+        "${note:+  (kept: ${(V)note})}"
+    done
+    (( ${#chosen} )) || continue
+    # confirm_explicit: --yes must not delete build folders.
+    if confirm_explicit "Delete ${#chosen} build folder(s), $(human_size "$bytes"), from $project?"; then
+      _project_builds_delete "$root" "$project" "${chosen[@]}"
+    else
+      log DECLINE "category=project_builds project=\"$project\" size_bytes=$bytes"
     fi
   done
 
@@ -3023,7 +3348,7 @@ main() {
     printf '  %s(dry-run: nothing will be deleted)%s\n' "$C_YELLOW" "$C_RESET"
   fi
   if (( ASSUME_YES )); then
-    printf '  %s(--yes: prompts auto-accepted; Xcode Archives & iOS backups still double-prompt; app builds, simulator data, sudo & npm upgrades still ask)%s\n' "$C_YELLOW" "$C_RESET"
+    printf '  %s(--yes: prompts auto-accepted; Xcode Archives & iOS backups still double-prompt; app builds, project build folders, simulator data, sudo & npm upgrades still ask)%s\n' "$C_YELLOW" "$C_RESET"
   fi
   if (( PREPARE_PNPM )); then
     printf '  %s(--prepare-for-pnpm: only npm/yarn caches across all Node versions will be touched)%s\n' "$C_YELLOW" "$C_RESET"
