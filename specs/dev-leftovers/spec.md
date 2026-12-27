@@ -39,8 +39,8 @@ No new exception to the rule on `rm -rf`: the two new paths are literal, and sim
 None for this change.
 
 ## Deliberately does NOT do
-Each of these was deleted by hand and would need the user to change a safety rule first (open item
-O1 in `task.md`):
+Each of these was deleted by hand, but the safety rules exclude it. The user confirmed on 2026-12-27
+that they stay out:
 - unused Android NDK versions, old Chrome copies in `/private/var/folders` (paths are not literal);
 - screenshots in project folders and AI chat history (user data, not a cache).
 Also kept: the dotslash cache (excluded on purpose in cb5c930) and the 7-day limit of `temp`.

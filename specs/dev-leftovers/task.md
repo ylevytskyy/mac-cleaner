@@ -1,6 +1,6 @@
 # Task: dev-leftovers
 
-Status: blocked
+Status: done
 Template: full
 Lane: feature
 Modules: none
@@ -43,7 +43,7 @@ Teach mac-cleaner.sh the leftovers that were deleted by hand, where its safety r
 | D3 | Syntax | `zsh -n mac-cleaner.sh` | exit 0 | E3 |
 | D4 | Preview of every category on the real Mac | `./mac-cleaner.sh --dry-run --yes </dev/null` | exit 0, no ERROR, nothing deleted | E4 |
 | D5 | Scan of the real Mac | `./mac-cleaner.sh --scan` | exit 0, no ERROR | E5 |
-| D6 | The locations of R3 are offered by the script, or the user accepts that they stay out | the user's answer | a quoted decision | O1 |
+| D6 | The locations of R3 are offered by the script, or the user accepts that they stay out | the user's answer | a quoted decision | accepted: "ok" (2026-12-27) |
 
 ## Checklists
 ### Before the first edit
@@ -62,7 +62,7 @@ Teach mac-cleaner.sh the leftovers that were deleted by hand, where its safety r
 - [x] Refute pass walked this file row by row (`pipeline/task-file.md`)
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0 (O1)
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
@@ -98,8 +98,12 @@ Security:
 ## Criteria changes
 D6 and R3 added after the first review: the request can be read as covering every location that was deleted by hand.
 
+Narrowing accepted (R3, D6). Asked: "Should the script stay away from old Android NDKs, old Chrome
+copies, project screenshots and AI chat history? Its safety rules exclude them today. I recommend
+leaving it that way". user: "ok" (2026-12-27)
+
 ## Refute pass
 Refute pass: by independent · report: `evidence/refute.json`
 
 ## Open items and blockers
-- [ ] O1 old NDK versions, old Chrome copies, project screenshots and AI chat history are not covered: the safety rules in AGENTS.md exclude them — needs: a decision to keep them out or to change the rules, from the user
+None.
