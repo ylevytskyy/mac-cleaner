@@ -449,11 +449,18 @@ scan_row() {
   log SCAN "category=$logcat bytes=$bytes${bound:+ bound=upper}"
 }
 
+runs() {
+  # runs <-x|-f> <pattern> — true if such a process runs (-x: exact name, -f: command
+  # line). -a: without it pgrep leaves out the processes that it was started from, such
+  # as Claude Code or the editor whose terminal runs this script.
+  pgrep "-a${1#-}" "$2" >/dev/null 2>&1
+}
+
 skip_if_running() {
-  # skip_if_running <name> <log_cat> <app> <pgrep args>... — true (and logged) if
+  # skip_if_running <name> <log_cat> <app> <-x|-f> <pattern> — true (and logged) if
   # the app runs. --scan only reads, so it goes on and marks the row instead.
   local name="$1" logcat="$2" app="$3"; shift 3
-  pgrep "$@" >/dev/null 2>&1 || return 1
+  runs "$@" || return 1
   if (( SCAN_ONLY )); then
     SCAN_BLOCKED_BY="$app"
     return 1
@@ -1092,7 +1099,7 @@ category_trash() {
 #   - The deletion target is the matched child's resolved absolute path
 _android_studio_runs() {
   # _android_studio_runs <path>... — true (and reported) if its caches must stay
-  (( $# )) && pgrep -f "$(app_pattern "Android Studio")" >/dev/null 2>&1 || return 1
+  (( $# )) && runs -f "$(app_pattern "Android Studio")" || return 1
   (( SCAN_ONLY )) && return 0
   printf '  %sAndroid Studio is running, keeping its caches. Close it to clear them.%s\n' "$C_YELLOW" "$C_RESET"
   log SKIP "category=app_caches reason=android_studio_running entry=Google/AndroidStudio*"
@@ -1716,7 +1723,7 @@ _browser_clean() {
     return 0
   fi
   SCAN_BLOCKED_BY=""
-  if pgrep "${probe[@]}" >/dev/null 2>&1; then
+  if runs "${probe[@]}"; then
     if (( ! SCAN_ONLY )); then
       printf '  %s%s is running, skipping its caches.%s\n' "$C_YELLOW" "$display" "$C_RESET"
       log SKIP "category=$logcat reason=app_running"
@@ -1776,7 +1783,7 @@ _browser_clean_firefox() {
   done
   process="$(app_pattern Firefox)"
   # Every edition (Developer Edition, Nightly) runs as "firefox".
-  pgrep -x firefox >/dev/null 2>&1 && process="=firefox"
+  runs -x firefox && process="=firefox"
   _browser_clean firefox "Browser" "Firefox" "$process" "$root" "${targets[@]}"
 }
 
@@ -1936,7 +1943,7 @@ category_intelligence_platform() {
 category_wallpaper_aerials() {
   local name="Wallpaper aerials (videos + thumbnails)"
   local aerials="$HOME/Library/Application Support/com.apple.wallpaper/aerials"
-  if (( ! SCAN_ONLY )) && pgrep -x ScreenSaverEngine >/dev/null 2>&1; then
+  if (( ! SCAN_ONLY )) && runs -x ScreenSaverEngine; then
     section "$name"
     printf '  %sScreensaver is running, skipping (file handles in use).%s\n' "$C_YELLOW" "$C_RESET"
     log SKIP "category=wallpaper_aerials reason=screensaver_running"
@@ -2059,9 +2066,8 @@ category_python_extras() {
 _pnpm_tool_running() {
   # "pnpm dlx" (also "pnpx", "pnpm create") runs tools straight from this cache. Look for
   # the tool and for the pnpm that started it: a tool may replace its own command line.
-  # -a: without it pgrep leaves out its own ancestors, such as a tool that runs this script.
   local pnpm='(^|[/ ])pnpm([.][cm]?js)?'
-  pgrep -af "/Library/Caches/pnpm/|$pnpm( .*)? (dlx|create)( |$)|(^|[/ ])(pnpx|pnx)( |$)" >/dev/null 2>&1
+  runs -f "/Library/Caches/pnpm/|$pnpm( .*)? (dlx|create)( |$)|(^|[/ ])(pnpx|pnx)( |$)"
 }
 
 category_node_extras() {
@@ -2122,8 +2128,7 @@ category_claude_cache() {
   # The native install runs via ~/.local/bin/claude -> versions/<x.y.z>, so the
   # process name is the version; match "claude" as a path component in argv
   # too, plus the npm build (node .../claude-code/cli.js).
-  if pgrep -x claude >/dev/null 2>&1 ||
-     pgrep -f '(^|/)claude( |$)|claude-code/cli[.]js' >/dev/null 2>&1; then
+  if runs -x claude || runs -f '(^|/)claude( |$)|claude-code/cli[.]js'; then
     note="
   Claude Code is running: keeping ~/.claude/shell-snapshots, live sessions depend on it."
     log SKIP "category=claude_cache reason=app_running entry=shell-snapshots"
@@ -2172,7 +2177,7 @@ category_llm_caches() {
   done
 
   # Ollama daemon hint — informational, no auto-stop (GUI-app posture).
-  if [[ -e "$HOME/.ollama/models" ]] && pgrep -x ollama >/dev/null 2>&1; then
+  if [[ -e "$HOME/.ollama/models" ]] && runs -x ollama; then
     printf '  %sNote:%s Ollama daemon is running. Quit Ollama.app or run %slaunchctl stop com.ollama.Ollama%s for a clean delete.\n' \
       "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
   fi
