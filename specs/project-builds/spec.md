@@ -46,7 +46,8 @@ widened by other categories. All of these conditions must hold for every deleted
 6. The folder holds no git repository of its own, bare ones included, because that could be somebody's work.
    Swift's own package copies (`checkouts` and `repositories`) are the only exception.
 7. The folder is not in use. If open files cannot be listed, or the folder's name holds a
-   character that `lsof` prints differently (a control character or a backslash), it is
+   character that `lsof` prints differently (such as a control character, an invisible
+   formatting character or a backslash), it is
    left alone (assumption).
 8. A Swift `.build` holds only what Swift itself puts there for a debug build: its known
    files and folders, and no `.app`, `.xcarchive`, `.ipa`, `.dmg` or `.pkg` outside the

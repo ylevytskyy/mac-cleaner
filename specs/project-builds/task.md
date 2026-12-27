@@ -71,8 +71,8 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
-| E1 | `python3 -I specs/project-builds/smoke.py` | EXEC | VERIFIED | `evidence/d1-scenarios.log` | 36 passed, 0 failed |
-| E2 | `python3 -I specs/project-builds/mutants.py` | EXEC | VERIFIED | `evidence/d2-mutants.log` | 31 of 31 mutants killed |
+| E1 | `python3 -I specs/project-builds/smoke.py` | EXEC | VERIFIED | `evidence/d1-scenarios.log` | 37 passed, 0 failed |
+| E2 | `python3 -I specs/project-builds/mutants.py` | EXEC | VERIFIED | `evidence/d2-mutants.log` | 32 of 32 mutants killed |
 | E3 | `python3 -I specs/app-builds/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py` | EXEC | VERIFIED | `evidence/d3-existing.log` | all pass; one expected category count changed from 67 to 68 |
 | E4 | `zsh -n mac-cleaner.sh` | EXEC | VERIFIED | `evidence/d4-syntax.log` | exit 0 |
 | E5 | `./mac-cleaner.sh --scan --only project_builds` | EXEC | VERIFIED | `evidence/d5-scan.log` | exit 0, 2.31 GB, no ERROR |
@@ -80,7 +80,7 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 | E7 | `./mac-cleaner.sh --dry-run --only project_builds < <(yes y)` | EXEC | VERIFIED | `evidence/d6-equivalent.log` | same check without the pipe: exit 0, no ERROR, nothing cleaned, every listed folder still there |
 | E8 | `python3 -I specs/running-apps/smoke.py && python3 -I specs/dev-leftovers/smoke.py && python3 -I specs/dev-leftovers/mutants.py` | EXEC | VERIFIED | `evidence/d7-main-suites.log` | 3 and 13 scenarios pass, 14 of 14 mutants caught |
 
-- Red runs before the code: `evidence/red-inuse-prompts.log`, `evidence/red-review.log`, `evidence/red-second-review.log`. The first of them ends in a traceback of the test helper, fixed since. The first scan scenarios failed with "Unknown category". The git and symlink scenarios were written after their checks, so E2 is their proof.
+- Red runs before the code: `evidence/red-inuse-prompts.log`, `evidence/red-review.log`, `evidence/red-second-review.log`, `evidence/red-fifth-review.log`. The first of them ends in a traceback of the test helper, fixed since. The first scan scenarios failed with "Unknown category". The git and symlink scenarios were written after their checks, so E2 is their proof.
 - App builds, old and new script on the real projects: identical `--dry-run` output with 18 builds (run by hand, no receipt).
 - Security: secrets PASS; dependencies SKIP (no manifest changed); network SKIP (no network calls added); permissions PASS; environments and secrets PASS (none used); access and data isolation PASS (own projects only, conditions 1 to 8 of the spec).
 
@@ -90,6 +90,7 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 - Since main counts the temp step as the fifth exception to safety rule 1, this category is the sixth. The rules the user approved are unchanged.
 - R8 added after the second review: the rule was in Goal and spec condition 1, but had no row.
 - Spec condition 8 (a Swift `.build` with more than a debug build stays) was added after the approval to keep R5. It keeps more than the approval asked for. To be named in the final message.
+- Spec condition 7 names invisible formatting characters since the fifth review: `lsof` prints 128 characters as codes that zsh calls printable, so a folder in use under such a name was deleted. Checked by hand against the real `lsof` with every character that the file system accepts (297,332): the new check misses none.
 - Not named in the approval: Android intermediates of release builds are deleted with the folder. To be named in the final message.
 
 ## Refute pass

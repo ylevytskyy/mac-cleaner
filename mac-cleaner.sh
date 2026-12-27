@@ -2727,8 +2727,10 @@ _project_builds_busy() {
   reply=()
   for (( i = 1; i <= $#; i++ )); do
     p="${real[i]}"
-    # lsof prints control characters and backslashes in its own way: no match, no proof.
-    if (( ${#holders} != $# )) || [[ "$p" == *[^[:print:]]* || "$p" == *\\* ]]; then
+    # lsof prints backslashes and what the system library calls unprintable in its own
+    # way: no match, no proof. =~ asks that library, but fails on bytes that are not text;
+    # [:print:] of zsh catches those, but lets 128 characters through.
+    if (( ${#holders} != $# )) || [[ "$p" == *[^[:print:]]* || "$p" =~ '[^[:print:]]' || "$p" == *\\* ]]; then
       reply+=("cannot check if it is in use")
     elif _project_build_holds_more "$p"; then
       reply+=("holds more than a debug build")

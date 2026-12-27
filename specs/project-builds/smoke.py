@@ -465,6 +465,19 @@ def names_lsof_prints_differently_are_kept(sb):
     expect(sb.scanned() == 0, "a folder that cannot be matched was counted", sb.out)
 
 
+def invisible_characters_do_not_hide_an_open_file(sb):
+    # zsh counts these characters as printable, but lsof prints them as codes.
+    repo = sb.repo("alpha")
+    folders = [sb.add(repo / name, "rust") for name in ("a\u2068b\u2069", "word\u2060joiner", "flag\U000e0067")]
+    emoji = sb.add(repo / "emoji \U0001f680", "rust")
+    with reader(folders[0] / "debug/deps/unit.o"):
+        expect(sb.scanned() == du(emoji), "scan counted a folder that lsof prints differently", sb.out)
+        out = sb.clean(input="y\n")
+    for folder in folders:
+        expect(folder.exists(), "a folder that cannot be checked was deleted", out)
+    expect(not emoji.exists(), "an ordinary name was kept", out)
+
+
 # ── prompts and deletion ─────────────────────────────────────────────────
 
 def yes_deletes_nothing_without_an_answer(sb):
@@ -601,6 +614,7 @@ SCENARIOS = [
     a_folder_changed_minutes_ago_is_kept,
     nothing_is_deleted_when_open_files_cannot_be_listed,
     names_lsof_prints_differently_are_kept,
+    invisible_characters_do_not_hide_an_open_file,
     yes_deletes_nothing_without_an_answer,
     each_project_has_its_own_answer,
     finished_builds_next_to_a_deleted_folder_stay,

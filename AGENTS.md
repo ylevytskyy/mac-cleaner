@@ -43,7 +43,7 @@ No package manager or build system — intentional (see
 - Isolation: worktree.
 
 ## Repo layout & gotchas
-- `mac-cleaner.sh` is the entire tool (3,388 lines; `wc -l`); `docs/superpowers/specs/` holds
+- `mac-cleaner.sh` is the entire tool (3,390 lines; `wc -l`); `docs/superpowers/specs/` holds
   the design specs — read `2026-04-22-mac-cleaner-design.md` before any non-trivial behavior
   change; safety invariants there are non-negotiable (no dynamic paths for `rm -rf` outside
   six named, tightly-scoped exceptions; tool-detection before invoking; auto-skip empty
@@ -135,7 +135,7 @@ No package manager or build system — intentional (see
   3. Auto-skip empty caches — when `du_safe` returns 0, print "already empty, skipping", log
      `SKIP reason=empty`, and do not prompt.
   4. `--yes` never bypasses the typed-`DELETE` prompts on `category_xcode_archives` or
-     `category_ios_backups` (mac-cleaner.sh:3170, spec
+     `category_ios_backups` (mac-cleaner.sh:3172, spec
      `2026-05-30-tier1-and-userdata-additions-design.md`) — iOS backups are user data, not a
      cache. It also never answers a `confirm_explicit` prompt; keep these explicit:
      `category_app_builds` (builds may not be reproducible exactly; its xcarchives need a

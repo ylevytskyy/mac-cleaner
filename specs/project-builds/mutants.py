@@ -80,7 +80,9 @@ MUTANTS = {
     "7 list cannot be trusted": ("nothing_is_deleted_when_open_files_cannot_be_listed", [
         ("if (!seen) exit 1", "")]),
     "7 names lsof prints differently": ("names_lsof_prints_differently_are_kept", [
-        (' || [[ "$p" == *[^[:print:]]* || "$p" == *\\\\* ]]; then', "; then")]),
+        (' || [[ "$p" == *[^[:print:]]* || "$p" =~ \'[^[:print:]]\' || "$p" == *\\\\* ]]; then', "; then")]),
+    "7 names only zsh calls printable": ("invisible_characters_do_not_hide_an_open_file", [
+        (' || "$p" =~ \'[^[:print:]]\'', "")]),
     "recheck of the folder": ("a_folder_that_changes_during_the_prompt_is_kept", [
         (f"if ! {SAFE}; then", "if false; then")]),
     "recheck of its use": ("a_folder_opened_during_the_prompt_is_kept", [
