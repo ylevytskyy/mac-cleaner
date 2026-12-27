@@ -1,6 +1,6 @@
 # Task: project-builds
 
-Status: open
+Status: blocked
 Template: full
 Lane: feature
 Modules: none
@@ -33,19 +33,19 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 
 | # | Behavior (kind) | Old location | New location | Status | Evidence |
 |---|---|---|---|---|---|
-| I1 | app_builds finds, groups and deletes the same builds; its search and project-name helpers become shared (side effect) | `mac-cleaner.sh` _app_builds_find, _app_build_project | `mac-cleaner.sh` _projects_find, _app_build_project | open | |
-| I2 | Every other category, flag and total is unchanged (side effect) | `mac-cleaner.sh` | same | open | |
+| I1 | app_builds finds, groups and deletes the same builds; its search and project-name helpers become shared (side effect) | `mac-cleaner.sh` _app_builds_find, _app_build_project | `mac-cleaner.sh` _projects_find, _app_build_project | preserved | D3 |
+| I2 | Every other category, flag and total is unchanged (side effect) | `mac-cleaner.sh` | same | preserved | D3 |
 
 ## Done criteria
 
 | # | Check (what is observed) | Command or observation | Bar | Evidence |
 |---|---|---|---|---|
-| D1 | Every scenario of the spec, on the real script in a temporary HOME | `python3 -I specs/project-builds/smoke.py` | exit 0, 0 failed | |
-| D2 | The scenarios can fail: each safety condition removed in turn | `python3 -I specs/project-builds/mutants.py` | every broken copy fails a scenario; exit 0 | |
-| D3 | Existing suites | `python3 -I specs/app-builds/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py` | exit 0 | |
-| D4 | Syntax | `zsh -n mac-cleaner.sh` | exit 0 | |
-| D5 | Scan of the real projects | `./mac-cleaner.sh --scan --only project_builds` | exit 0, no ERROR, nothing deleted | |
-| D6 | Dry run on the real projects, every prompt answered y | `yes y \| ./mac-cleaner.sh --dry-run --only project_builds` | exit 0, no ERROR, no "cleaned", every folder still there | |
+| D1 | Every scenario of the spec, on the real script in a temporary HOME | `python3 -I specs/project-builds/smoke.py` | exit 0, 0 failed | E1 |
+| D2 | The scenarios can fail: each safety condition removed in turn | `python3 -I specs/project-builds/mutants.py` | every broken copy fails a scenario; exit 0 | E2 |
+| D3 | Existing suites | `python3 -I specs/app-builds/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py` | exit 0 | E3 |
+| D4 | Syntax | `zsh -n mac-cleaner.sh` | exit 0 | E4 |
+| D5 | Scan of the real projects | `./mac-cleaner.sh --scan --only project_builds` | exit 0, no ERROR, nothing deleted | E5 |
+| D6 | Dry run on the real projects, every prompt answered y | `yes y \| ./mac-cleaner.sh --dry-run --only project_builds` | exit 0, no ERROR, no "cleaned", every folder still there | O1 |
 
 ## Checklists
 ### Before the first edit
@@ -53,13 +53,13 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 - [x] Inventory written, or "Not applicable" with a reason
 - [x] Every done criterion has a command and a bar
 - [x] Module items added below (`modules/`); a design task pastes `templates/design-check.md`
-- [ ] `scripts/check-task.sh` run once on this open file: criteria locked
+- [x] `scripts/check-task.sh` run once on this open file: criteria locked
 
 ### Build
-- [ ] Scenarios seen failing on the previous script for the right reason, then green
+- [x] Scenarios seen failing on the previous script for the right reason, then green
 
 ### Verify
-- [ ] Security report lines recorded (`pipeline/security.md`)
+- [x] Security report lines recorded (`pipeline/security.md`)
 - [ ] Every criterion row points at an evidence row that ran its command
 - [ ] Refute pass walked this file row by row (`pipeline/task-file.md`)
 
@@ -69,10 +69,23 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
+| E1 | `python3 -I specs/project-builds/smoke.py` | EXEC | VERIFIED | `evidence/d1-scenarios.log` | 35 passed, 0 failed |
+| E2 | `python3 -I specs/project-builds/mutants.py` | EXEC | VERIFIED | `evidence/d2-mutants.log` | 26 of 26 mutants killed |
+| E3 | `python3 -I specs/app-builds/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py` | EXEC | VERIFIED | `evidence/d3-existing.log` | all pass; one expected category count changed from 65 to 66 |
+| E4 | `zsh -n mac-cleaner.sh` | EXEC | VERIFIED | `evidence/d4-syntax.log` | exit 0 |
+| E5 | `./mac-cleaner.sh --scan --only project_builds` | EXEC | VERIFIED | `evidence/d5-scan.log` | exit 0, 2.31 GB, no ERROR |
+| E6 | `yes y \| ./mac-cleaner.sh --dry-run --only project_builds` | EXEC | NOT VERIFIED | `evidence/d6-dry-run.log` | exit 141 from `yes` (broken pipe, the runner uses pipefail); output is complete, no ERROR, every folder still there |
+| E7 | `./mac-cleaner.sh --dry-run --only project_builds < <(yes y)` | EXEC | VERIFIED | `evidence/d6-equivalent.log` | same check without the pipe: exit 0, no ERROR, nothing cleaned, every listed folder still there |
+
+- Red runs before the code: `evidence/red-inuse-prompts.log`, `evidence/red-review.log`. The first scan scenarios failed with "Unknown category". The git and symlink scenarios were written after their checks, so E2 is their proof.
+- App builds, old and new script on the real projects: identical `--dry-run` output with 18 builds (run by hand, no receipt).
+- Security: secrets PASS; dependencies SKIP (no manifest changed); network SKIP (no network calls added); permissions PASS; environments and secrets PASS (none used); access and data isolation PASS (own projects only, conditions 1 to 8 of the spec).
 
 ## Criteria changes
+None made. O1 proposes one.
 
 ## Refute pass
-Refute pass: by independent · report: `evidence/refute.json` · pending
+Refute pass: by independent · report: `evidence/refute.json` 
 
 ## Open items and blockers
+- [ ] O1 the command of D6 cannot exit with 0 in the evidence runner, because `yes` always ends with a broken pipe. E7 shows the same check without the pipe — needs: the user's acceptance of the command of E7 for D6.
