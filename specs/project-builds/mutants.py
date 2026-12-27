@@ -35,17 +35,38 @@ MUTANTS = {
         ('    -o \\( -type d \\( "${APP_BUILD_EXCLUDED_FIND[@]}" \\) -prune \\)\n', "\n")]),
     "4 symlinks": ("a_folder_that_changes_during_the_prompt_is_kept", [
         ('[[ -d "$p" && ! -L "$p" ]] || return 1', ":"),
-        ('[[ "${p:A}" == "${root:A}/$rel" ]] || return 1', ":")]),
+        ('[[ "${p:A}" == "${root:A}/$rel" ]] || return 1', ":"),
+        ('if [[ "${p:A}" != "${root:A}/${p#$root/}" ]]; then', "if false; then")]),
     "5 git proof": ("scan_ignores_a_folder_with_a_tracked_file", [
-        ('  _app_build_untracked "$p" || return 1\n', "")]),
+        ('  _app_build_untracked "$p" || return 1\n', ""),
+        ('  _project_build_unlisted "$p" || return 1\n', "")]),
+    "5 every repository, any letter case": ("scan_ignores_files_tracked_under_another_name", [
+        ('  _project_build_unlisted "$p" || return 1\n', "")]),
+    "5 error from git": ("scan_ignores_folders_git_cannot_vouch_for", [
+        ('  _app_build_untracked "$p" || return 1\n', ""),
+        ('[[ "$name" == complete: ]] || return 1', ":")]),
     "5 missing git": ("missing_git_skips_the_category", [("if ! have git; then", "if false; then")]),
     "6 repository inside": ("scan_ignores_a_folder_with_a_repository_inside", [
         ('  _project_build_no_repository "$p"\n', "")]),
+    "6 bare repository": ("scan_ignores_a_bare_repository_inside", [
+        ("-o -type f -name HEAD -execdir /bin/test -d objects -a -d refs \\;", "")]),
+    "6 and 7 unreadable folder": ("scan_ignores_a_folder_that_cannot_be_read_completely", [
+        ("-print -quit 2>/dev/null)\" || return 1", "-print -quit 2>/dev/null)\" || true"),
+        ("elif ! recent=\"$(/usr/bin/find -P \"$p\" -mmin -5 -print -quit 2>/dev/null)\" ||",
+         "elif recent=\"$(/usr/bin/find -P \"$p\" -mmin -5 -print -quit 2>/dev/null || true)\" &&")]),
+    "8 release build": ("swift_release_builds_and_apps_are_kept", [
+        ("-iname release -print", "-iname nothing -print")]),
+    "8 app": ("swift_release_builds_and_apps_are_kept", [("-iname '*.app' -o", "")]),
     "6 Swift exception only for Swift": ("scan_counts_swift_package_copies", [
-        ('if [[ "${1:t}" == .build ]]; then', "if true; then")]),
+        ('if [[ "${1:t}" == .build ]]; then own', "if true; then own")]),
     "7 open files": ("folders_in_use_are_kept", [
         ('elif [[ "${holders[i]}" != free ]]; then', "elif false; then")]),
-    "7 changed minutes ago": ("a_folder_changed_minutes_ago_is_kept", [("-mmin -5", "-mmin -1")]),
+    "7 changed minutes ago": ("a_folder_changed_minutes_ago_is_kept", [("-mmin -5", "-mmin -3")]),
+    "7 letter case": ("letter_case_does_not_hide_an_open_file", [
+        ("path = tolower(substr($0, 2))", "path = substr($0, 2)")]),
+    "7 in-use check comes last": ("a_folder_opened_during_the_last_checks_is_kept", [
+        ('    if ! _project_build_safe "$root" "$p"; then', '    _project_builds_busy "$p"\n    if ! _project_build_safe "$root" "$p"; then'),
+        ("    # After the slow checks: a program may have started to use the folder meanwhile.\n    _project_builds_busy \"$p\"\n", "")]),
     "7 list cannot be trusted": ("nothing_is_deleted_when_open_files_cannot_be_listed", [
         ("if (!seen) exit 1", "")]),
     "7 names lsof prints differently": ("names_lsof_prints_differently_are_kept", [

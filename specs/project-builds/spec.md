@@ -40,21 +40,30 @@ widened by other categories. All of these conditions must hold for every deleted
    `intermediates`, `.git`, `.claude`, `.build` or `.cxx` (in any letter case).
 4. Neither the folder nor any folder between it and the root is a symlink.
 5. Git proves that nothing in the folder is tracked, with the same checks as `app_builds`.
-   A folder outside a repository, or one git reports an error for, is left alone. If git is
-   missing, the category is skipped.
-6. The folder holds no git repository of its own, because that could be somebody's work.
+   Every repository above the folder is asked, not only the nearest one, and names are
+   compared without letter case. A folder outside a repository, or one git reports an error
+   for, is left alone. If git is missing, the category is skipped.
+6. The folder holds no git repository of its own, bare ones included, because that could be somebody's work.
    Swift's own package copies (`checkouts` and `repositories`) are the only exception.
 7. The folder is not in use. If open files cannot be listed, or the folder's name holds a
    character that `lsof` prints differently (a control character or a backslash), it is
    left alone (assumption).
+8. A Swift `.build` holds no release build (a folder named `release` at most three levels
+   down) and no `.app`, `.xcarchive` or `.ipa`. Swift keeps debug and release builds in the
+   same folder, so such a folder stays as a whole.
 
-All conditions are checked when the folder is found and again right before it is deleted.
+All conditions are checked when the folder is found and again before it is deleted. The
+in-use check comes last. A program that opens the folder in the moment between that check
+and the deletion is not noticed.
+
+`lsof` shows only the user's own programs. One that another user runs, for example with
+`sudo`, is noticed only if it changed a file in the last 5 minutes.
 There is no age limit: projects built every day would never qualify.
 
 ## Confirmation
 
 - Each project lists the size and path of every build folder before its prompt. A folder in
-  use is listed as kept, with the name of the program. A virtual machine is named as
+  use, or with a release build, is listed as kept, with the reason. A virtual machine is named as
   "Docker or another virtual machine": it holds the files of every folder that a container
   shares.
 - One y/N prompt per project. `--yes` does not skip it, and end of input declines.
@@ -74,7 +83,8 @@ None.
 
 ## Deliberately does NOT do
 
-- Delete finished apps, `build/outputs`, release mappings, or `target/release`.
+- Delete finished apps, `build/outputs`, release mappings, `target/release` or Swift release
+  builds. Android intermediates of release builds are deleted.
 - Delete emulators, simulators or `node_modules`.
 - Delete Xcode build folders with a custom name or Rust test variants: they have no standard
   name, and one held a token file.

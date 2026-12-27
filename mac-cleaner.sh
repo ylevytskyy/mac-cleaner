@@ -73,7 +73,8 @@ Flags:
   --list              List all available category keys and groups, then exit.
   --dry-run           Show what would be deleted without deleting. Still prompts.
   --yes, -y           Skip y/N prompts (Xcode Archives & iOS backups still double-prompt;
-                      app builds, sudo maintenance and npm global upgrades always ask).
+                      app builds, project build folders, sudo maintenance and npm global
+                      upgrades always ask).
   --prepare-for-pnpm  Clean only npm/yarn caches across nvm + brew Node versions; skip everything else.
   --include-volumes   Also prune Docker/Podman named volumes (DESTROYS DATA). Off by default.
   --help, -h          This message.
@@ -2568,17 +2569,51 @@ _project_build_marked() {
   return 1
 }
 
+# Swift keeps its own copies of packages, with their history, in these folders.
+typeset -a SWIFT_PACKAGE_COPIES=(\( -path ./checkouts -o -path ./repositories
+  -o -path ./index-build/checkouts -o -path ./index-build/repositories \) -prune -o)
+
 # _project_build_no_repository <build folder> — true if no git repository is inside.
-# Swift keeps its own copies of packages, with their history, in two known folders.
+# A bare repository has no .git: it is a folder with HEAD, objects and refs.
 _project_build_no_repository() {
   local nested=""
   local -a own=()
-  if [[ "${1:t}" == .build ]]; then
-    own=(\( -path ./checkouts -o -path ./repositories
-      -o -path ./index-build/checkouts -o -path ./index-build/repositories \) -prune -o)
-  fi
-  nested="$(cd -q -- "$1" && /usr/bin/find -P . "${own[@]}" -iname .git -print -quit 2>/dev/null)" || return 1
+  if [[ "${1:t}" == .build ]]; then own=("${SWIFT_PACKAGE_COPIES[@]}"); fi
+  nested="$(cd -q -- "$1" && /usr/bin/find -P . "${own[@]}" \( -iname .git \
+    -o -type f -name HEAD -execdir /bin/test -d objects -a -d refs \; \) -print -quit 2>/dev/null)" || return 1
   [[ -z "$nested" ]]
+}
+
+# _project_build_unlisted <build folder> — true if no repository above the folder tracks
+# a file in it. _app_build_untracked asks only the nearest one, and git ignores the case
+# of ASCII letters only.
+_project_build_unlisted() {
+  local real="${1:A}" dir="${1:A:h}" prefix="" name=""
+  while [[ "$dir" != / ]]; do
+    if [[ -e "$dir/.git" ]]; then
+      prefix="${(L)real#$dir/}/"
+      # The last line proves that git did not stop halfway.
+      while IFS= read -r -d '' name; do
+        [[ "$name" == complete: ]] && break
+        [[ "${(L)name}" != "$prefix"* ]] || return 1
+      done < <(_app_build_git "$dir" ls-files -z && printf 'complete:\0')
+      [[ "$name" == complete: ]] || return 1
+    fi
+    dir="${dir:h}"
+  done
+}
+
+# _project_build_holds_release <build folder> — true if a Swift folder holds a release
+# build or an app, or if that cannot be checked. Rust and Android keep theirs elsewhere.
+_project_build_holds_release() {
+  local found=""
+  [[ "${1:t}" == .build ]] || return 1
+  found="$(cd -q -- "$1" && {
+    /usr/bin/find -P . -maxdepth 3 "${SWIFT_PACKAGE_COPIES[@]}" -iname release -print -quit &&
+    /usr/bin/find -P . "${SWIFT_PACKAGE_COPIES[@]}" \
+      \( -iname '*.app' -o -iname '*.xcarchive' -o -iname '*.ipa' \) -print -quit
+  } 2>/dev/null)" || return 0
+  [[ -n "$found" ]]
 }
 
 # _project_build_safe <root> <build folder> — true only if every condition except "in
@@ -2594,11 +2629,12 @@ _project_build_safe() {
   [[ "${p:A}" == "${root:A}/$rel" ]] || return 1
   _project_build_marked "$p" || return 1
   _app_build_untracked "$p" || return 1
+  _project_build_unlisted "$p" || return 1
   _project_build_no_repository "$p"
 }
 
 # _project_builds_busy <build folder>... — set the array reply to one entry per folder:
-# empty if nothing uses it, or the reason to keep it. Open files, working directories
+# empty if it can go, or the reason to keep it: a release build inside, or in use. Open files, working directories
 # and running programs all come from one lsof call. Without a list that can be
 # trusted, every folder counts as in use.
 _project_builds_busy() {
@@ -2630,6 +2666,8 @@ _project_builds_busy() {
     # lsof prints control characters and backslashes in its own way: no match, no proof.
     if (( ${#holders} != $# )) || [[ "$p" == *[^[:print:]]* || "$p" == *\\* ]]; then
       reply+=("cannot check if it is in use")
+    elif _project_build_holds_release "$p"; then
+      reply+=("holds a release build or an app")
     elif [[ "${holders[i]}" == *com.apple.Virtualization* ]]; then
       reply+=("in use by Docker or another virtual machine")
     elif [[ "${holders[i]}" != free ]]; then
@@ -2647,24 +2685,32 @@ _project_builds_busy() {
 # Checks each folder again, deletes it and records the result.
 _project_builds_delete() {
   local root="$1" project="$2"; shift 2
-  local p one_rc rc=0 before=0 after=0 tried=0
+  local p one_rc size reason rc=0 before=0 after=0 tried=0
   local -a reply=()
   for p in "$@"; do
-    _project_builds_busy "$p"
-    if [[ -n "${reply[1]}" ]]; then
-      printf '  %skept, %s:%s %s\n' "$C_YELLOW" "${reply[1]}" "$C_RESET" "${(V)p#$root/}"
-      log SKIP "category=project_builds project=\"$project\" reason=in_use"
-      continue
-    fi
-    # Last, so that nothing slow stands between this check and the deletion.
+    du_safe "$p"
+    size=$REPLY
     if ! _project_build_safe "$root" "$p"; then
       printf '  %skept, changed since it was listed:%s %s\n' "$C_YELLOW" "$C_RESET" "${(V)p#$root/}"
       log SKIP "category=project_builds project=\"$project\" reason=changed"
       continue
     fi
+    # After the slow checks: a program may have started to use the folder meanwhile.
+    _project_builds_busy "$p"
+    if [[ -n "${reply[1]}" ]]; then
+      printf '  %skept, %s:%s %s\n' "$C_YELLOW" "${(V)reply[1]}" "$C_RESET" "${(V)p#$root/}"
+      [[ "${reply[1]}" == holds* ]] && reason=release_build || reason=in_use
+      log SKIP "category=project_builds project=\"$project\" reason=$reason"
+      continue
+    fi
+    # Once more, because it takes no time: a symlink on the way would lead elsewhere.
+    if [[ "${p:A}" != "${root:A}/${p#$root/}" ]]; then
+      printf '  %skept, changed since it was listed:%s %s\n' "$C_YELLOW" "$C_RESET" "${(V)p#$root/}"
+      log SKIP "category=project_builds project=\"$project\" reason=changed"
+      continue
+    fi
     tried=1
-    du_safe "$p"
-    before=$(( before + REPLY ))
+    before=$(( before + size ))
     one_rc=0
     run_cmd "delete build folder" /bin/rm -rf -- "$p" || one_rc=$?
     (( one_rc )) && rc=$one_rc
@@ -2735,7 +2781,7 @@ category_project_builds() {
     b_project+=("$project")
     projects+=("$project")
   done
-  printf '  Size: %s%s%s can be deleted; folders in use are kept\n' \
+  printf '  Size: %s%s%s can be deleted; folders in use and release builds are kept\n' \
     "$C_YELLOW" "$(human_size "$total")" "$C_RESET"
   (( total > 0 )) || log SKIP "category=project_builds reason=empty"
 

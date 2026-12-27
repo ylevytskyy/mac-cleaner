@@ -217,6 +217,43 @@ def scan_ignores_folders_git_cannot_vouch_for(sb):
     expect(sb.scanned() == 0, "a folder was counted without proof from git", sb.out)
 
 
+def scan_ignores_files_tracked_under_another_name(sb):
+    # Git folds the case of ASCII letters only.
+    repo = sb.repo("alpha")
+    sb.git(repo, "config", "core.ignorecase", "true")
+    folder = sb.add(repo / "Ядро", "rust")
+    commit(sb, repo, str(folder / "deps/unit.o"))
+    (repo / "Ядро").rename(repo / "tmp")
+    (repo / "tmp").rename(repo / "ядро")
+    # Tracked by the outer repository, while the inner one knows nothing about it.
+    outer = sb.repo("outer")
+    inner = sb.add(outer / "lib", "rust")
+    commit(sb, outer, str(inner / "deps/unit.o"))
+    sb.git(outer / "lib", "init", "-q")
+    expect(sb.scanned() == 0, "a folder with a tracked file was counted", sb.out)
+
+
+def scan_ignores_a_bare_repository_inside(sb):
+    folder = sb.add(sb.repo("alpha"), "rust")
+    (folder / "work.git").mkdir()
+    sb.git(folder / "work.git", "init", "-q", "--bare")
+    age_tree(folder, 1)
+    expect(sb.scanned() == 0, "a folder with a bare repository inside was counted", sb.out)
+    # A file named HEAD is not a repository.
+    plain = sb.add(sb.repo("beta"), "rust")
+    put(plain / "docs/HEAD", 10)
+    age_tree(plain, 1)
+    expect(sb.scanned() == du(plain), "a plain file named HEAD kept the folder", sb.out)
+
+
+def scan_ignores_a_folder_that_cannot_be_read_completely(sb):
+    folder = sb.add(sb.repo("alpha"), "rust")
+    (folder / "secret").mkdir()
+    age_tree(folder, 1)
+    (folder / "secret").chmod(0)
+    expect(sb.scanned() == 0, "an unreadable folder was counted", sb.out)
+
+
 def scan_ignores_symlinks(sb):
     outside = sb.home / "outside"
     outside.mkdir()
@@ -339,9 +376,45 @@ def a_virtual_machine_is_named_in_plain_words(sb):
     expect(folder.exists(), "a folder in use was deleted", out)
 
 
+def letter_case_does_not_hide_an_open_file(sb):
+    folder = sb.add(sb.repo("alpha"), "rust")
+    stub(sb.bin, "lsof", f'/usr/sbin/lsof "$@"\nprintf "p1\\ncother\\nn%s\\n" "{str(folder).upper()}/X"')
+    expect(sb.scanned() == 0, "a folder in use was counted", sb.out)
+
+
+def swift_release_builds_and_apps_are_kept(sb):
+    repo = sb.repo("alpha")
+    kept = []
+    for name in ("release/tool", "arm64-apple-macosx/release/tool", "out/Products/Release/tool",
+                 "MyApp.app/Contents/x", "dist/deep/er/still/MyApp.app/Contents/x", "a/My.xcarchive/x", "a/My.ipa"):
+        folder = sb.add(repo / f"m{len(kept)}", "swift")
+        put(folder / name, 10)
+        age_tree(folder, 1)
+        kept.append(folder)
+    debug = sb.add(repo / "debug-only", "swift")
+    put(debug / "arm64-apple-macosx/debug/tool", 10)
+    put(debug / "checkouts/pkg/release/notes", 10)
+    put(debug / "checkouts/pkg/Fixture.app/x", 10)
+    age_tree(debug, 1)
+    expect(sb.scanned() == du(debug), "scan did not count exactly the debug build", sb.out)
+    out = sb.clean(input="y\n")
+    expect(all(f.exists() for f in kept), "a release build or app was deleted", out)
+    expect(not debug.exists(), "the debug build was kept", out)
+    expect(out.count("kept: holds a release build or an app") == len(kept), "the reason is not shown", out)
+
+
+def a_folder_opened_during_the_last_checks_is_kept(sb):
+    """The slow checks run before the in-use check, not after it."""
+    folder = sb.add(sb.repo("alpha"), "rust")
+    flag = sb.root / "armed"
+    stub(sb.bin, "git", f'case "$*" in *--others*) [ -e "{flag}" ] && touch "{folder}/deps/unit.o";; esac\nexec /usr/bin/git "$@"')
+    out = sb.clean_with(flag.touch)
+    expect(folder.exists(), "a folder written to during the last checks was deleted", out)
+
+
 def a_folder_changed_minutes_ago_is_kept(sb):
     folder = sb.add(sb.repo("alpha"), "gradle", hours=5)
-    speed.age(folder / "deps/unit.o", 2 / 1440)
+    speed.age(folder / "deps/unit.o", 4 / 1440)
     expect(sb.scanned() == 0, "a folder that is being built was counted", sb.out)
     out = sb.clean(input="y\n")
     expect(folder.exists() and "kept: changed in the last 5 minutes" in out, "it was not kept", out)
@@ -482,6 +555,9 @@ SCENARIOS = [
     scan_ignores_a_folder_with_a_tracked_file,
     scan_ignores_a_tracked_folder_renamed_only_by_case,
     scan_ignores_folders_git_cannot_vouch_for,
+    scan_ignores_files_tracked_under_another_name,
+    scan_ignores_a_bare_repository_inside,
+    scan_ignores_a_folder_that_cannot_be_read_completely,
     scan_ignores_symlinks,
     scan_skips_a_symlinked_search_root,
     scan_ignores_a_folder_with_a_repository_inside,
@@ -489,6 +565,9 @@ SCENARIOS = [
     missing_git_skips_the_category,
     folders_in_use_are_kept,
     a_virtual_machine_is_named_in_plain_words,
+    letter_case_does_not_hide_an_open_file,
+    swift_release_builds_and_apps_are_kept,
+    a_folder_opened_during_the_last_checks_is_kept,
     a_folder_changed_minutes_ago_is_kept,
     nothing_is_deleted_when_open_files_cannot_be_listed,
     names_lsof_prints_differently_are_kept,
