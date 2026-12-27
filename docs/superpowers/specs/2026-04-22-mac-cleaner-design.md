@@ -44,7 +44,7 @@ No other flags in v1.
 | yarn classic cache | `yarn cache clean` | Only if `yarn` v1 detected |
 | yarn berry cache | `yarn cache clean --all` | If `yarn` v2+ |
 | pnpm store | `pnpm store prune` | If `pnpm` present |
-| Homebrew | `brew cleanup -s && brew autoremove` | Old versions + downloads |
+| Homebrew | `brew cleanup -s --prune=all && brew autoremove` | Old versions + all downloads |
 
 ### Dev-tool caches (bigger wins)
 
@@ -53,6 +53,8 @@ No other flags in v1.
 | Xcode DerivedData | `~/Library/Developer/Xcode/DerivedData/*` | Safe; regenerated on next build |
 | Xcode Archives | `~/Library/Developer/Xcode/Archives/*` | **Double-prompted.** These are App Store submission archives. |
 | iOS Simulator unavailable | `xcrun simctl delete unavailable` | Removes sim devices for uninstalled runtimes |
+| Idle simulator data | `xcrun simctl erase <id>` | Asks per simulator; `--yes` never answers (`specs/dev-leftovers/spec.md`) |
+| Xcode device install copies | `~/Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches/AppInstallationBinaryDeltas` | Literal path |
 | CocoaPods cache | `~/Library/Caches/CocoaPods` | Tool-specific subdir only |
 | Gradle cache | `~/.gradle/caches` | Regenerated on next build |
 | Android build cache | `~/.android/build-cache` | Regenerated |
