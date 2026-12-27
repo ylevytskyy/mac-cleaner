@@ -8,6 +8,7 @@ Run: python3 -I specs/dev-leftovers/smoke.py [scenario ...]
 
 import importlib.util
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -66,7 +67,7 @@ def running(sb, command, after=0):
     stub(sb.bin, "pgrep", (
         'echo x >> "$HOME/pgrep-calls"\n'
         f'[ "$(/usr/bin/wc -l < "$HOME/pgrep-calls")" -gt {after} ] || exit 1\n'
-        '[ "$1" = -f ] && /usr/bin/grep -Eq -- "$2" "$HOME/command.txt"'))
+        'case "$1" in -*f*) /usr/bin/grep -Eq -- "$2" "$HOME/command.txt" ;; *) exit 1 ;; esac'))
 
 
 def pnpm_download_cache_stays_while_a_tool_runs_from_it(sb):
@@ -101,6 +102,19 @@ def a_pnpm_tool_started_during_the_prompt_keeps_its_cache(sb):
     expect(rc == 0, f"rc={rc}", out)
     expect(tool.exists(), "the cache was deleted", out)
     expect(not logs.exists(), "the other paths were not cleaned", out)
+
+
+def pnpm_download_cache_stays_when_the_tool_itself_starts_the_cleaner(sb):
+    # The real pgrep: by default it leaves out the processes that it was started from.
+    (sb.bin / "pgrep").unlink()
+    tool = put(sb.home / "Library/Caches/pnpm/dlx/abc/tool.sh")
+    tool.write_text(f'/bin/zsh "{base.SCRIPT}" --yes --only node_extras\nexit $?\n')
+    logs = put(sb.home / ".npm/_logs/x")
+    r = subprocess.run(sb.isolated("/bin/sh", str(tool)), env=sb.env, stdin=subprocess.DEVNULL,
+                       text=True, capture_output=True, timeout=60)
+    expect(r.returncode == 0, f"rc={r.returncode}", r.stdout + r.stderr)
+    expect(tool.exists(), "the tool deleted its own folder", r.stdout)
+    expect(not logs.exists(), "the other paths were not cleaned", r.stdout)
 
 
 def scan_marks_the_pnpm_cache_of_a_running_tool(sb):
@@ -234,6 +248,7 @@ SCENARIOS = {f.__name__: f for f in (
     pnpm_download_cache_stays_while_a_tool_runs_from_it,
     pnpm_download_cache_goes_while_another_pnpm_command_runs,
     a_pnpm_tool_started_during_the_prompt_keeps_its_cache,
+    pnpm_download_cache_stays_when_the_tool_itself_starts_the_cleaner,
     scan_marks_the_pnpm_cache_of_a_running_tool,
     coredevice_copies_go_and_everything_beside_them_stays,
     only_the_simulator_that_got_a_yes_is_reset,

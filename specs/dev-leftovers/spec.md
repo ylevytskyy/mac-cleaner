@@ -20,7 +20,8 @@ by hand, where the safety rules allow it.
 2. `node_extras` also deletes `~/Library/Caches/pnpm`. While a tool started by `pnpm dlx`,
    `pnpm create` or `pnpx` runs, that folder is kept, the user is told, and the other paths are
    still cleaned. The check looks for the tool and for the pnpm that started it, because a tool may
-   replace its own command line (`http-server` does), and runs again right before deletion.
+   replace its own command line (`http-server` does). It also counts a tool that started the
+   cleaner itself, and runs again right before deletion.
    `--scan` shows the folder in its own row, outside the total.
 3. New category `coredevice`: `~/Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches/AppInstallationBinaryDeltas`.
 4. New category `sim_data`: every simulator that is shut down and holds at least 50 MB (A: a reset

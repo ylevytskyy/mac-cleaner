@@ -2059,8 +2059,9 @@ category_python_extras() {
 _pnpm_tool_running() {
   # "pnpm dlx" (also "pnpx", "pnpm create") runs tools straight from this cache. Look for
   # the tool and for the pnpm that started it: a tool may replace its own command line.
+  # -a: without it pgrep leaves out its own ancestors, such as a tool that runs this script.
   local pnpm='(^|[/ ])pnpm([.][cm]?js)?'
-  pgrep -f "/Library/Caches/pnpm/|$pnpm( .*)? (dlx|create)( |$)|(^|[/ ])(pnpx|pnx)( |$)" >/dev/null 2>&1
+  pgrep -af "/Library/Caches/pnpm/|$pnpm( .*)? (dlx|create)( |$)|(^|[/ ])(pnpx|pnx)( |$)" >/dev/null 2>&1
 }
 
 category_node_extras() {
