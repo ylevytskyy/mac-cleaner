@@ -73,8 +73,8 @@ Flags:
   --list              List all available category keys and groups, then exit.
   --dry-run           Show what would be deleted without deleting. Still prompts.
   --yes, -y           Skip y/N prompts (Xcode Archives & iOS backups still double-prompt;
-                      app builds, project build folders, sudo maintenance and npm global
-                      upgrades always ask).
+                      app builds, project build folders, simulator data, sudo maintenance and
+                      npm global upgrades always ask).
   --prepare-for-pnpm  Clean only npm/yarn caches across nvm + brew Node versions; skip everything else.
   --include-volumes   Also prune Docker/Podman named volumes (DESTROYS DATA). Off by default.
   --help, -h          This message.
@@ -108,6 +108,8 @@ typeset -a CATEGORIES=(
   "deriveddata|xcode|category_xcode_derived|Xcode DerivedData"
   "archives|xcode|category_xcode_archives|Xcode Archives (double-prompted)"
   "ios_sim|xcode|category_ios_sim|iOS Simulator unavailable runtimes"
+  "sim_data|xcode|category_sim_data|Apps and data inside idle simulators (always asks)"
+  "coredevice|xcode|category_coredevice_deltas|Xcode copies of apps installed on devices"
   "coresimulator|xcode|category_coresimulator_caches|iOS Simulator dyld caches"
   "coresimulator_logs|xcode|category_coresimulator_logs|iOS Simulator runtime and crash logs"
   "xctest|xcode|category_xctest_xcpg_devices|Xcode test and playground devices"
@@ -449,11 +451,18 @@ scan_row() {
   log SCAN "category=$logcat bytes=$bytes${bound:+ bound=upper}"
 }
 
+runs() {
+  # runs <-x|-f> <pattern> — true if such a process runs (-x: exact name, -f: command
+  # line). -a: without it pgrep leaves out the processes that it was started from, such
+  # as Claude Code or the editor whose terminal runs this script.
+  pgrep "-a${1#-}" "$2" >/dev/null 2>&1
+}
+
 skip_if_running() {
-  # skip_if_running <name> <log_cat> <app> <pgrep args>... — true (and logged) if
+  # skip_if_running <name> <log_cat> <app> <-x|-f> <pattern> — true (and logged) if
   # the app runs. --scan only reads, so it goes on and marks the row instead.
   local name="$1" logcat="$2" app="$3"; shift 3
-  pgrep "$@" >/dev/null 2>&1 || return 1
+  runs "$@" || return 1
   if (( SCAN_ONLY )); then
     SCAN_BLOCKED_BY="$app"
     return 1
@@ -684,8 +693,9 @@ cleanup_deno_cache() {
 
 cleanup_brew() {
   local rc=0
-  run_cmd "brew cleanup -s"   brew cleanup -s || rc=$?
-  run_cmd "brew autoremove"   brew autoremove || rc=$?
+  # Without --prune=all brew keeps the downloads of every installed package.
+  run_cmd "brew cleanup -s --prune=all" brew cleanup -s --prune=all || rc=$?
+  run_cmd "brew autoremove" brew autoremove || rc=$?
   return $rc
 }
 
@@ -753,9 +763,9 @@ category_brew() {
   if have brew; then
     p="$(brew --cache 2>/dev/null)" || p="-"
     if (( SCAN_ONLY )); then
-      # The cache also holds downloads that "brew cleanup" keeps, so ask brew. The
-      # answer takes seconds: fine next to the other scans, too slow for a prompt.
-      if out="$(HOMEBREW_NO_AUTO_UPDATE=1 brew cleanup -s -n 2>/dev/null)"; then
+      # brew also counts the old versions outside its cache, so ask brew. The answer
+      # takes seconds: fine next to the other scans, too slow for a prompt.
+      if out="$(HOMEBREW_NO_AUTO_UPDATE=1 brew cleanup -s --prune=all -n 2>/dev/null)"; then
         if [[ "$out" =~ 'free approximately ([0-9.]+) ?([KMGT]?)B' ]]; then
           case "${match[2]}" in
             K) bytes=1024 ;; M) bytes=1048576 ;; G) bytes=1073741824 ;; T) bytes=1099511627776 ;; *) bytes=1 ;;
@@ -1084,14 +1094,14 @@ category_trash() {
 
 # category_app_caches — deletes immediate children of ~/Library/Caches, except the
 # names on the denylist and anything in Google/ other than AndroidStudio* and Chrome.
-# One of the five allowed exceptions to the "no dynamic rm -rf" rule (AGENTS.md):
+# One of the six allowed exceptions to the "no dynamic rm -rf" rule (AGENTS.md):
 #   - Parent is hardcoded ($HOME/Library/Caches)
 #   - Iteration is over immediate children only (no ** recursion)
 #   - Every candidate is checked against a hardcoded denylist first
 #   - The deletion target is the matched child's resolved absolute path
 _android_studio_runs() {
   # _android_studio_runs <path>... — true (and reported) if its caches must stay
-  (( $# )) && pgrep -f "$(app_pattern "Android Studio")" >/dev/null 2>&1 || return 1
+  (( $# )) && runs -f "$(app_pattern "Android Studio")" || return 1
   (( SCAN_ONLY )) && return 0
   printf '  %sAndroid Studio is running, keeping its caches. Close it to clear them.%s\n' "$C_YELLOW" "$C_RESET"
   log SKIP "category=app_caches reason=android_studio_running entry=Google/AndroidStudio*"
@@ -1715,7 +1725,7 @@ _browser_clean() {
     return 0
   fi
   SCAN_BLOCKED_BY=""
-  if pgrep "${probe[@]}" >/dev/null 2>&1; then
+  if runs "${probe[@]}"; then
     if (( ! SCAN_ONLY )); then
       printf '  %s%s is running, skipping its caches.%s\n' "$C_YELLOW" "$display" "$C_RESET"
       log SKIP "category=$logcat reason=app_running"
@@ -1775,7 +1785,7 @@ _browser_clean_firefox() {
   done
   process="$(app_pattern Firefox)"
   # Every edition (Developer Edition, Nightly) runs as "firefox".
-  pgrep -x firefox >/dev/null 2>&1 && process="=firefox"
+  runs -x firefox && process="=firefox"
   _browser_clean firefox "Browser" "Firefox" "$process" "$root" "${targets[@]}"
 }
 
@@ -1935,7 +1945,7 @@ category_intelligence_platform() {
 category_wallpaper_aerials() {
   local name="Wallpaper aerials (videos + thumbnails)"
   local aerials="$HOME/Library/Application Support/com.apple.wallpaper/aerials"
-  if (( ! SCAN_ONLY )) && pgrep -x ScreenSaverEngine >/dev/null 2>&1; then
+  if (( ! SCAN_ONLY )) && runs -x ScreenSaverEngine; then
     section "$name"
     printf '  %sScreensaver is running, skipping (file handles in use).%s\n' "$C_YELLOW" "$C_RESET"
     log SKIP "category=wallpaper_aerials reason=screensaver_running"
@@ -2055,23 +2065,53 @@ category_python_extras() {
   finish_cleanup python_extras "$rc" "$total" "$REPLY"
 }
 
+_pnpm_tool_running() {
+  # "pnpm dlx" (also "pnpx", "pnpm create") runs tools straight from this cache. Look for
+  # the tool and for the pnpm that started it: a tool may replace its own command line.
+  local pnpm='(^|[/ ])pnpm([.][cm]?js)?'
+  runs -f "/Library/Caches/pnpm/|$pnpm( .*)? (dlx|create)( |$)|(^|[/ ])(pnpx|pnx)( |$)"
+}
+
 category_node_extras() {
+  local pnpm_cache="$HOME/Library/Caches/pnpm"
   local -a PATHS=(
     "$HOME/Library/Caches/node-gyp"
     "$HOME/.npm/_logs"
   )
   local total p rel rc=0
+  local busy=1 keep="A tool started by pnpm dlx is running: keeping ~/Library/Caches/pnpm."
+  if ! _pnpm_tool_running; then
+    PATHS+=("$pnpm_cache")
+    busy=0
+  fi
   du_safe "${PATHS[@]}"
   total=$REPLY
   if (( SCAN_ONLY )); then
     scan_row "Node toolchain extras" node_extras "$total"
+    if (( busy )); then
+      du_safe "$pnpm_cache"
+      SCAN_BLOCKED_BY="A pnpm dlx tool"
+      scan_row "pnpm download cache" "node_extras entry=pnpm" "$REPLY"
+      SCAN_BLOCKED_BY=""
+    fi
     return 0
   fi
   section "Node toolchain extras"
-  printf '  ~/Library/Caches/node-gyp, ~/.npm/_logs\n'
+  local -a shown=("${(@)PATHS/#$HOME/~}")
+  printf '  %s\n' "${(j:, :)shown}"
+  if (( busy )); then
+    printf '  %s\n' "$keep"
+    log SKIP "category=node_extras reason=app_running entry=pnpm"
+  fi
   offer node_extras "$total" || return 0
   for p in "${PATHS[@]}"; do
     [[ -e "$p" ]] || continue
+    # Again: a tool may have started while the prompt waited.
+    if [[ "$p" == "$pnpm_cache" ]] && _pnpm_tool_running; then
+      printf '  %s\n' "$keep"
+      log SKIP "category=node_extras reason=app_running entry=pnpm"
+      continue
+    fi
     rel="${p/#$HOME/~}"
     run_cmd "rm -rf $rel" /bin/rm -rf -- "$p" || rc=$?
   done
@@ -2090,8 +2130,7 @@ category_claude_cache() {
   # The native install runs via ~/.local/bin/claude -> versions/<x.y.z>, so the
   # process name is the version; match "claude" as a path component in argv
   # too, plus the npm build (node .../claude-code/cli.js).
-  if pgrep -x claude >/dev/null 2>&1 ||
-     pgrep -f '(^|/)claude( |$)|claude-code/cli[.]js' >/dev/null 2>&1; then
+  if runs -x claude || runs -f '(^|/)claude( |$)|claude-code/cli[.]js'; then
     note="
   Claude Code is running: keeping ~/.claude/shell-snapshots, live sessions depend on it."
     log SKIP "category=claude_cache reason=app_running entry=shell-snapshots"
@@ -2140,7 +2179,7 @@ category_llm_caches() {
   done
 
   # Ollama daemon hint — informational, no auto-stop (GUI-app posture).
-  if [[ -e "$HOME/.ollama/models" ]] && pgrep -x ollama >/dev/null 2>&1; then
+  if [[ -e "$HOME/.ollama/models" ]] && runs -x ollama; then
     printf '  %sNote:%s Ollama daemon is running. Quit Ollama.app or run %slaunchctl stop com.ollama.Ollama%s for a clean delete.\n' \
       "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET"
   fi
@@ -2525,7 +2564,7 @@ category_app_builds() {
 
 # ── build folders in project folders ─────────────────────
 #
-# Fifth exception to safety rule 1. Every condition is listed in
+# Sixth exception to safety rule 1. Every condition is listed in
 # specs/project-builds/spec.md § Safety rule exception. Only build folders that the
 # project's own tools recreate, next to the file that proves what they are. Each one
 # is checked again right before it is deleted. Git checks and the search are shared
@@ -2951,6 +2990,73 @@ category_xcode_devicesupport() {
     "$HOME/Library/Developer/Xcode/visionOS DeviceSupport"
 }
 
+# Apps, logins and files inside simulators that are shut down. "simctl erase" resets a
+# simulator and keeps its name and id; it refuses one that is running. This is data, not
+# a cache, so each simulator has its own prompt, which --yes never answers.
+category_sim_data() {
+  local devices="$HOME/Library/Developer/CoreSimulator/Devices"
+  local min=$(( 50 * 1048576 ))   # a simulator that was just reset holds about 18 MB
+  local list line name udid size i rc total=0 cleaned=$CATEGORIES_CLEANED dry=$DRY_COUNT
+  # Parallel arrays, one entry per simulator.
+  local -a names=() udids=() sizes=()
+
+  if ! have xcrun; then
+    log SKIP "category=sim_data reason=tool_not_installed"
+    return 0
+  fi
+  # Without Xcode there is an xcrun, but no simctl.
+  if ! list="$(xcrun simctl list devices available 2>/dev/null)"; then
+    if (( ! SCAN_ONLY )); then
+      section "Idle simulator data"
+      printf '  %sXcode did not list any simulators, skipping%s\n' "$C_DIM" "$C_RESET"
+    fi
+    log SKIP "category=sim_data reason=simctl_failed"
+    return 0
+  fi
+  for line in "${(@f)list}"; do
+    [[ "$line" =~ '^ +(.+) \(([0-9A-F-]{36})\) \(Shutdown\) *$' ]] || continue
+    name="$match[1]" udid="$match[2]"
+    du_safe "$devices/$udid/data"
+    (( REPLY >= min )) || continue
+    names+=("$name")
+    udids+=("$udid")
+    sizes+=("$REPLY")
+    total=$(( total + REPLY ))
+  done
+
+  if (( SCAN_ONLY )); then
+    scan_row "Idle simulator data" sim_data "$total"
+    return 0
+  fi
+  section "Idle simulator data"
+  printf '  apps, logins and files inside simulators that are shut down; the simulators stay\n'
+  if (( ! ${#udids} )); then
+    printf '  %snone found, skipping%s\n' "$C_DIM" "$C_RESET"
+    log SKIP "category=sim_data reason=empty"
+    return 0
+  fi
+  for (( i = 1; i <= ${#udids}; i++ )); do
+    name="${(V)names[i]}" udid="$udids[i]" size="$sizes[i]" rc=0
+    # confirm_explicit: --yes must not delete logins and test data.
+    if ! confirm_explicit "Reset $name? This deletes $(human_size "$size") of its apps and data."; then
+      log DECLINE "category=sim_data device=$udid size_bytes=$size"
+      continue
+    fi
+    run_cmd "xcrun simctl erase $udid" xcrun simctl erase "$udid" || rc=$?
+    du_safe "$devices/$udid/data"
+    finish_cleanup "sim_data device=$udid" "$rc" "$size" "$REPLY"
+  done
+  count_as_one_category "$cleaned" "$dry"
+}
+
+# What CoreDevice (the Xcode service for real devices) caches to install app updates.
+# It lives in a Caches folder, so macOS programs must cope with its absence.
+category_coredevice_deltas() {
+  run_paths_category "Xcode device install copies" "coredevice" \
+    "Cached copies of apps that Xcode installed on your devices" \
+    "$HOME/Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches/AppInstallationBinaryDeltas"
+}
+
 # Xcode documentation caches & downloaded docsets; re-downloaded on demand.
 category_xcode_docs() {
   run_paths_category "Xcode documentation" "xcode_docs" \
@@ -3240,7 +3346,7 @@ main() {
     printf '  %s(dry-run: nothing will be deleted)%s\n' "$C_YELLOW" "$C_RESET"
   fi
   if (( ASSUME_YES )); then
-    printf '  %s(--yes: prompts auto-accepted; Xcode Archives & iOS backups still double-prompt; app builds, sudo & npm upgrades still ask)%s\n' "$C_YELLOW" "$C_RESET"
+    printf '  %s(--yes: prompts auto-accepted; Xcode Archives & iOS backups still double-prompt; app builds, project build folders, simulator data, sudo & npm upgrades still ask)%s\n' "$C_YELLOW" "$C_RESET"
   fi
   if (( PREPARE_PNPM )); then
     printf '  %s(--prepare-for-pnpm: only npm/yarn caches across all Node versions will be touched)%s\n' "$C_YELLOW" "$C_RESET"

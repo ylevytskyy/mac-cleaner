@@ -1,6 +1,6 @@
 # Build folders in project folders
 
-Status: approved by the user on 2026-12-27 (the fifth safety exception, the four folder
+Status: approved by the user on 2026-12-27 (the safety exception, the four folder
 kinds and the rules below). Points marked "assumption" or "added" were decided during the build.
 
 ## Goal
@@ -19,7 +19,7 @@ projects that the project's own tools recreate, and deletes the ones the user co
 
 ## Safety rule exception
 
-This is the fifth exception to "no dynamic path construction for `rm -rf`". It cannot be
+This is the sixth exception to "no dynamic path construction for `rm -rf`". It cannot be
 widened by other categories. All of these conditions must hold for every deleted path:
 
 1. The search root is the hardcoded `$HOME/Documents/Projects`. No flag or environment

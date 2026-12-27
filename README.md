@@ -14,10 +14,12 @@ No daemons, no config, no dependencies beyond the tools whose caches it cleans.
 | Bun cache | `~/.bun/install/cache` (`bun pm cache rm`) |
 | Deno cache | `~/Library/Caches/deno` (`deno clean`) |
 | uv cache | `~/.cache/uv` (`uv cache clean`) |
-| Homebrew | `brew cleanup -s` + `brew autoremove` |
+| Homebrew | `brew cleanup -s --prune=all` + `brew autoremove` — downloads of installed packages go too |
 | Xcode DerivedData | `~/Library/Developer/Xcode/DerivedData` |
 | Xcode Archives | `~/Library/Developer/Xcode/Archives` *(double-prompted: requires typing `DELETE`)* |
 | iOS Simulators | `xcrun simctl delete unavailable` |
+| Idle simulator data | `xcrun simctl erase <id>` for each simulator that is shut down and holds at least 50 MB *(deletes the apps, logins and files inside; the simulator keeps its name and id; asks once per simulator, also with `--yes`)* |
+| Xcode device install copies | `~/Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches/AppInstallationBinaryDeltas` — cached copies of apps that Xcode installed on your devices |
 | CocoaPods | `~/Library/Caches/CocoaPods` |
 | Gradle | `~/.gradle/caches` *(stops the Gradle/Kotlin daemons first to avoid lock-induced partial deletes)* |
 | Android build cache | `~/.android/build-cache` |
@@ -26,7 +28,7 @@ No daemons, no config, no dependencies beyond the tools whose caches it cleans.
 | Expo / Metro | `~/.expo/cache`, `/tmp/metro-*`, `/tmp/haste-map-*`, `/tmp/react-*` |
 | pip cache | `pip3 cache purge` (or `pip cache purge`) |
 | Python toolchain extras | `~/.cache/pre-commit`, `~/Library/Caches/pypoetry`, `~/.cache/pypoetry` (and `~/Library/Caches/pip` when pip itself is gone) |
-| Node toolchain extras | `~/Library/Caches/node-gyp`, `~/.npm/_logs` |
+| Node toolchain extras | `~/Library/Caches/node-gyp`, `~/.npm/_logs`, `~/Library/Caches/pnpm` *(the last one stays while a tool started by `pnpm dlx` runs from it)* |
 | Trash | `~/.Trash` |
 | App caches | `~/Library/Caches/*` immediate children, denylist-filtered (Apple system, sync state, login-bearing apps preserved) |
 | Temp dirs | `/tmp` and `$TMPDIR` — your entries older than 7 days; an entry stays if anything in it is newer, locked, read-only, a socket or a pipe; Metro caches in `/tmp` belong to the Expo / Metro row |
@@ -98,7 +100,7 @@ These are real System Data contributors but the safety/value tradeoff doesn't fi
 ./mac-cleaner.sh --only <cats>     # clean only specified categories/groups (e.g. --only node,uv)
 ./mac-cleaner.sh --skip <cats>     # skip specified categories/groups (e.g. --skip xcode,trash)
 ./mac-cleaner.sh --dry-run         # preview only — prints every command, deletes nothing
-./mac-cleaner.sh --yes             # auto-accept prompts (Archives & iOS backups still double-prompt; app builds always ask)
+./mac-cleaner.sh --yes             # auto-accept prompts (Archives & iOS backups still double-prompt; app builds, project build folders and simulator data always ask)
 ./mac-cleaner.sh --include-volumes # also prune Docker/Podman named volumes (DESTROYS DATA)
 ./mac-cleaner.sh --help
 ```
@@ -141,8 +143,8 @@ At the end you get a summary: total bytes freed, number of categories cleaned, a
 
 ## Safety
 
-- **Nothing is deleted without an explicit prompt.** `--yes` skips the y/N, but the Xcode Archives **and iOS device backups** prompts always require typing the literal string `DELETE`. `--yes` never answers the app builds and project build folders prompts.
-- **iOS device backups are the only user-data category.** They are guarded with a per-backup listing plus the typed-`DELETE` confirm; apart from app builds, every other category deletes only regenerable caches.
+- **Nothing is deleted without an explicit prompt.** `--yes` skips the y/N, but the Xcode Archives **and iOS device backups** prompts always require typing the literal string `DELETE`. `--yes` never answers the app builds, project build folders and simulator data prompts.
+- **iOS device backups are the only category with irreplaceable user data.** They are guarded with a per-backup listing plus the typed-`DELETE` confirm. Simulator data (apps, logins and files inside idle simulators) and app builds have their own prompts; every other category deletes only regenerable caches.
 - **App builds may not be reproducible exactly.** Only files in an allowlist of output folders are offered, such as `builds/`, `build/outputs/` and `app/release/`. Anything tracked by git, outside a git repository, reached through a symlink or inside an `rnd` folder is left alone. Each build is checked again right before it is deleted. An xcarchive may hold the only symbols for reading crash reports, so deleting one requires typing `DELETE`. Full rules: [`specs/app-builds/spec.md`](specs/app-builds/spec.md). Preview: `./mac-cleaner.sh --dry-run --only app_builds`.
 - **Project build folders are rebuilt by the project's own tools,** but the next build is slow, and CocoaPods projects need `pod install` first. Release builds, finished apps and mappings are not touched; a Swift `.build` that holds anything besides a debug build stays as a whole. Android intermediates of release builds do go, but not the finished files in `build/outputs`. A folder is left alone if anything in it is tracked by git, if it holds a git repository of its own, or if a running program has it open or changed it in the last 5 minutes. While Docker runs, that includes folders it has open. Programs of other users, such as ones started with `sudo`, cannot be seen. Each folder is checked again right before it is deleted. Full rules: [`specs/project-builds/spec.md`](specs/project-builds/spec.md). Preview: `./mac-cleaner.sh --dry-run --only project_builds`.
 - **`sudo` is used in exactly one place** — the opt-in System maintenance step (`purge` / `mdutil`), which reclaims no disk and is excluded from the freed total. Everything else runs as your user.

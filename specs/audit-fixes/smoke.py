@@ -299,7 +299,7 @@ comm='2.1.999'
 args='/Users/someone/.local/bin/claude --resume abc'
 mode=''; pat=''
 while [ $# -gt 0 ]; do
-  case "$1" in -x) mode=x ;; -f) mode=f ;; -*) ;; *) pat="$1" ;; esac
+  case "$1" in -x|-ax) mode=x ;; -f|-af) mode=f ;; -*) ;; *) pat="$1" ;; esac
   shift
 done
 case "$mode" in

@@ -1,12 +1,12 @@
 # Task: project-builds
 
-Status: blocked
+Status: open
 Template: full
 Lane: feature
 Modules: none
 Design: none
 Ticket: none
-Base: origin/main @ 2ce90ed
+Base: origin/main @ 2ce90ed, main @ 413975a merged in
 
 ## Goal
 Add a category that deletes rebuildable build folders in `~/Documents/Projects`, as a fifth safety exception (`spec.md`).
@@ -46,7 +46,8 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 | D3 | Existing suites | `python3 -I specs/app-builds/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py` | exit 0 | E3 |
 | D4 | Syntax | `zsh -n mac-cleaner.sh` | exit 0 | E4 |
 | D5 | Scan of the real projects | `./mac-cleaner.sh --scan --only project_builds` | exit 0, no ERROR, nothing deleted | E5 |
-| D6 | Dry run on the real projects, every prompt answered y | `yes y \| ./mac-cleaner.sh --dry-run --only project_builds` | exit 0, no ERROR, no "cleaned", every folder still there | O1 |
+| D6 | Dry run on the real projects, every prompt answered y | `./mac-cleaner.sh --dry-run --only project_builds < <(yes y)` | exit 0, no ERROR, no "cleaned", every folder still there | E7 |
+| D7 | The suites that came with main | `python3 -I specs/running-apps/smoke.py && python3 -I specs/dev-leftovers/smoke.py && python3 -I specs/dev-leftovers/mutants.py` | exit 0 | E8 |
 
 ## Checklists
 ### Before the first edit
@@ -61,7 +62,7 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 
 ### Verify
 - [x] Security report lines recorded (`pipeline/security.md`)
-- [ ] Every criterion row points at an evidence row that ran its command
+- [x] Every criterion row points at an evidence row that ran its command
 - [x] Refute pass walked this file row by row (`pipeline/task-file.md`)
 
 ### Close
@@ -72,18 +73,21 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 |---|---|---|---|---|---|
 | E1 | `python3 -I specs/project-builds/smoke.py` | EXEC | VERIFIED | `evidence/d1-scenarios.log` | 36 passed, 0 failed |
 | E2 | `python3 -I specs/project-builds/mutants.py` | EXEC | VERIFIED | `evidence/d2-mutants.log` | 31 of 31 mutants killed |
-| E3 | `python3 -I specs/app-builds/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py` | EXEC | VERIFIED | `evidence/d3-existing.log` | all pass; one expected category count changed from 65 to 66 |
+| E3 | `python3 -I specs/app-builds/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py` | EXEC | VERIFIED | `evidence/d3-existing.log` | all pass; one expected category count changed from 67 to 68 |
 | E4 | `zsh -n mac-cleaner.sh` | EXEC | VERIFIED | `evidence/d4-syntax.log` | exit 0 |
 | E5 | `./mac-cleaner.sh --scan --only project_builds` | EXEC | VERIFIED | `evidence/d5-scan.log` | exit 0, 2.31 GB, no ERROR |
 | E6 | `yes y \| ./mac-cleaner.sh --dry-run --only project_builds` | EXEC | NOT VERIFIED | `evidence/d6-dry-run.log` | exit 141 from `yes` (broken pipe, the runner uses pipefail); output is complete, no ERROR, every folder still there |
 | E7 | `./mac-cleaner.sh --dry-run --only project_builds < <(yes y)` | EXEC | VERIFIED | `evidence/d6-equivalent.log` | same check without the pipe: exit 0, no ERROR, nothing cleaned, every listed folder still there |
+| E8 | `python3 -I specs/running-apps/smoke.py && python3 -I specs/dev-leftovers/smoke.py && python3 -I specs/dev-leftovers/mutants.py` | EXEC | VERIFIED | `evidence/d7-main-suites.log` | 3 and 13 scenarios pass, 14 of 14 mutants caught |
 
 - Red runs before the code: `evidence/red-inuse-prompts.log`, `evidence/red-review.log`, `evidence/red-second-review.log`. The first of them ends in a traceback of the test helper, fixed since. The first scan scenarios failed with "Unknown category". The git and symlink scenarios were written after their checks, so E2 is their proof.
 - App builds, old and new script on the real projects: identical `--dry-run` output with 18 builds (run by hand, no receipt).
 - Security: secrets PASS; dependencies SKIP (no manifest changed); network SKIP (no network calls added); permissions PASS; environments and secrets PASS (none used); access and data isolation PASS (own projects only, conditions 1 to 8 of the spec).
 
 ## Criteria changes
-- No D row changed. O1 proposes a new command for D6.
+- The command of D6 changed from `yes y \| ./mac-cleaner.sh …` to `./mac-cleaner.sh … < <(yes y)`, because `yes` always ends with a broken pipe and the runner uses pipefail; the bar is the same. The gap was shown to the user in plain words, user: "так" (2026-12-27).
+- D7 added when main was merged in: its suites did not exist when the criteria were locked.
+- Since main counts the temp step as the fifth exception to safety rule 1, this category is the sixth. The rules the user approved are unchanged.
 - R8 added after the second review: the rule was in Goal and spec condition 1, but had no row.
 - Spec condition 8 (a Swift `.build` with more than a debug build stays) was added after the approval to keep R5. It keeps more than the approval asked for. To be named in the final message.
 - Not named in the approval: Android intermediates of release builds are deleted with the folder. To be named in the final message.
@@ -92,4 +96,4 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 Refute pass: by independent · report: `evidence/refute.json` 
 
 ## Open items and blockers
-- [ ] O1 the command of D6 cannot exit with 0 in the evidence runner, because `yes` always ends with a broken pipe. E7 shows the same check without the pipe — needs: the user's acceptance of the command of E7 for D6. Its bar "no cleaned" means no "→ cleaned" result line; the introduction of the category contains the word.
+- [x] O1 the command of D6 could not exit with 0 in the evidence runner. Closed: the user accepted the command of E7 (see "Criteria changes"). Its bar "no cleaned" means no "→ cleaned" result line; the introduction of the category contains the word.

@@ -87,7 +87,7 @@ STUBS = {
     "deno": 'rm -rf "$HOME/Library/Caches/deno"',
     "uv": 'case "$2" in dir) echo "$HOME/.cache/uv" ;; clean) rm -rf "$HOME/.cache/uv" ;; esac',
     "pip3": 'case "$2" in dir) echo "$HOME/Library/Caches/pip" ;; purge) rm -rf "$HOME/Library/Caches/pip" ;; esac',
-    "brew": 'case "$*" in --cache) echo "$HOME/brewcache" ;; "cleanup -s") rm -rf "$HOME/brewcache" ;; esac',
+    "brew": 'case "$*" in --cache) echo "$HOME/brewcache" ;; "cleanup -s"|"cleanup -s --prune=all") rm -rf "$HOME/brewcache" ;; esac',
     "swift": 'rm -rf "$HOME/Library/Caches/org.swift.swiftpm"',
     "ccache": 'rm -rf "$HOME/Library/Caches/ccache"',
     "sccache": "exit 0", "bazel": "exit 0", "gradle": "exit 0", "xcrun": "exit 0",

@@ -482,7 +482,7 @@ def apps_in_the_home_applications_folder_are_detected(sb):
     for app in ("Google Chrome", "Visual Studio Code", "Slack"):
         with open(sb.root / "processes", "a") as f:
             f.write(f"/Users/someone/Applications/{app}.app/Contents/MacOS/x\n")
-    stub(sb.bin, "pgrep", f'[ "$1" = -f ] || exit 1\n/usr/bin/grep -Eq -- "$2" "{sb.root}/processes"')
+    stub(sb.bin, "pgrep", f'[ "$1" = -af ] || exit 1\n/usr/bin/grep -Eq -- "$2" "{sb.root}/processes"')
     rc, out = sb.run("--yes", "--only", "browsers")
     expect(rc == 0, f"rc={rc}", out)
     expect(all(p.exists() for p in kept), "cleaned the cache of a running app", out)
@@ -495,7 +495,7 @@ def apps_in_the_home_applications_folder_are_detected(sb):
     # Firefox Nightly has another app name, but the same process name.
     lib = sb.home / "Library"
     nightly = put(lib / "Caches/Firefox/Profiles/n.default/cache2/x")
-    stub(sb.bin, "pgrep", '[ "$*" = "-x firefox" ]')
+    stub(sb.bin, "pgrep", '[ "$*" = "-ax firefox" ]')
     rc, out = sb.run("--yes", "--only", "browsers")
     expect(rc == 0 and nightly.exists(), "cleaned Firefox Nightly while it runs", out)
 
@@ -603,7 +603,7 @@ def list_and_filters_share_one_registry(sb):
     keys = [r[0] for r in rows]
     used = {g for r in rows for g in r[1].split(",")}
     described = {l.split()[0] for l in groups.splitlines() if l.strip()}
-    expect(len(keys) == len(set(keys)) == 66, f"{len(keys)} keys", out)
+    expect(len(keys) == len(set(keys)) == 68, f"{len(keys)} keys", out)
     expect(used == described, f"groups differ: {used ^ described}", out)
     for name in keys + sorted(described):
         others = ",".join(k for k in keys if k != name)

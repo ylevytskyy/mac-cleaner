@@ -44,7 +44,7 @@ No other flags in v1.
 | yarn classic cache | `yarn cache clean` | Only if `yarn` v1 detected |
 | yarn berry cache | `yarn cache clean --all` | If `yarn` v2+ |
 | pnpm store | `pnpm store prune` | If `pnpm` present |
-| Homebrew | `brew cleanup -s && brew autoremove` | Old versions + downloads |
+| Homebrew | `brew cleanup -s --prune=all && brew autoremove` | Old versions + all downloads |
 
 ### Dev-tool caches (bigger wins)
 
@@ -53,6 +53,8 @@ No other flags in v1.
 | Xcode DerivedData | `~/Library/Developer/Xcode/DerivedData/*` | Safe; regenerated on next build |
 | Xcode Archives | `~/Library/Developer/Xcode/Archives/*` | **Double-prompted.** These are App Store submission archives. |
 | iOS Simulator unavailable | `xcrun simctl delete unavailable` | Removes sim devices for uninstalled runtimes |
+| Idle simulator data | `xcrun simctl erase <id>` | Asks per simulator; `--yes` never answers (`specs/dev-leftovers/spec.md`) |
+| Xcode device install copies | `~/Library/Containers/com.apple.CoreDevice.CoreDeviceService/Data/Library/Caches/AppInstallationBinaryDeltas` | Literal path |
 | CocoaPods cache | `~/Library/Caches/CocoaPods` | Tool-specific subdir only |
 | Gradle cache | `~/.gradle/caches` | Regenerated on next build |
 | Android build cache | `~/.android/build-cache` | Regenerated |
@@ -103,7 +105,7 @@ Single zsh file, ~300–400 lines, sections in this order:
 ## Safety guarantees
 
 - `set -euo pipefail` — fail fast on any command error, undefined var, or failed pipe stage.
-- **No dynamic path construction.** Every deletion target is either (a) a hardcoded absolute path, (b) the output of a known tool command (`brew cleanup`, `npm cache clean`). No `rm -rf "$foo/$bar"` where either var is user-influenced. Later specs add five narrow exceptions; the last two are `specs/app-builds/spec.md` and `specs/project-builds/spec.md`.
+- **No dynamic path construction.** Every deletion target is either (a) a hardcoded absolute path, (b) the output of a known tool command (`brew cleanup`, `npm cache clean`). No `rm -rf "$foo/$bar"` where either var is user-influenced. Later specs add six narrow exceptions; `AGENTS.md` lists them all.
 - **Xcode Archives** — double-prompted: standard y/N, then a second explicit "⚠ These are your App Store submissions. Type 'DELETE' to confirm:" requiring the literal string `DELETE` (case-sensitive). Anything else aborts this category.
 - **Currently-running apps** — not a concern here because we dropped the generic `~/Library/Caches` sweep. Tool caches like CocoaPods/Gradle are regenerated; if a build is in flight the worst case is that build restarts.
 - **Dry-run** — `run_cmd` prints the command prefixed with `[dry-run]` and skips execution. Size-before is still computed so user sees the potential savings.
