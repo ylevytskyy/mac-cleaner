@@ -2056,30 +2056,53 @@ category_python_extras() {
   finish_cleanup python_extras "$rc" "$total" "$REPLY"
 }
 
+_pnpm_tool_running() {
+  # "pnpm dlx" (also "pnpx", "pnpm create") runs tools straight from this cache. Look for
+  # the tool and for the pnpm that started it: a tool may replace its own command line.
+  local pnpm='(^|[/ ])pnpm([.][cm]?js)?'
+  pgrep -f "/Library/Caches/pnpm/|$pnpm( .*)? (dlx|create)( |$)|(^|[/ ])(pnpx|pnx)( |$)" >/dev/null 2>&1
+}
+
 category_node_extras() {
+  local pnpm_cache="$HOME/Library/Caches/pnpm"
   local -a PATHS=(
     "$HOME/Library/Caches/node-gyp"
     "$HOME/.npm/_logs"
   )
   local total p rel rc=0
-  # "pnpm dlx" runs tools straight from this cache.
-  if pgrep -f "/Library/Caches/pnpm/" >/dev/null 2>&1; then
-    log SKIP "category=node_extras reason=app_running entry=pnpm"
-  else
-    PATHS+=("$HOME/Library/Caches/pnpm")
+  local busy=1 keep="A tool started by pnpm dlx is running: keeping ~/Library/Caches/pnpm."
+  if ! _pnpm_tool_running; then
+    PATHS+=("$pnpm_cache")
+    busy=0
   fi
   du_safe "${PATHS[@]}"
   total=$REPLY
   if (( SCAN_ONLY )); then
     scan_row "Node toolchain extras" node_extras "$total"
+    if (( busy )); then
+      du_safe "$pnpm_cache"
+      SCAN_BLOCKED_BY="A pnpm dlx tool"
+      scan_row "pnpm download cache" "node_extras entry=pnpm" "$REPLY"
+      SCAN_BLOCKED_BY=""
+    fi
     return 0
   fi
   section "Node toolchain extras"
   local -a shown=("${(@)PATHS/#$HOME/~}")
   printf '  %s\n' "${(j:, :)shown}"
+  if (( busy )); then
+    printf '  %s\n' "$keep"
+    log SKIP "category=node_extras reason=app_running entry=pnpm"
+  fi
   offer node_extras "$total" || return 0
   for p in "${PATHS[@]}"; do
     [[ -e "$p" ]] || continue
+    # Again: a tool may have started while the prompt waited.
+    if [[ "$p" == "$pnpm_cache" ]] && _pnpm_tool_running; then
+      printf '  %s\n' "$keep"
+      log SKIP "category=node_extras reason=app_running entry=pnpm"
+      continue
+    fi
     rel="${p/#$HOME/~}"
     run_cmd "rm -rf $rel" /bin/rm -rf -- "$p" || rc=$?
   done

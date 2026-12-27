@@ -60,16 +60,57 @@ def pnpm_download_cache_goes_with_the_node_extras(sb):
     expect("~/Library/Caches/node-gyp, ~/.npm/_logs, ~/Library/Caches/pnpm\n" in out, "paths are not listed", out)
 
 
+def running(sb, command, after=0):
+    """A pgrep that sees one process, like the real -f, from call number after + 1 on."""
+    (sb.home / "command.txt").write_text(command + "\n")
+    stub(sb.bin, "pgrep", (
+        'echo x >> "$HOME/pgrep-calls"\n'
+        f'[ "$(/usr/bin/wc -l < "$HOME/pgrep-calls")" -gt {after} ] || exit 1\n'
+        '[ "$1" = -f ] && /usr/bin/grep -Eq -- "$2" "$HOME/command.txt"'))
+
+
 def pnpm_download_cache_stays_while_a_tool_runs_from_it(sb):
-    tool = put(sb.home / "Library/Caches/pnpm/dlx/abc/node_modules/tool/bin.js")
-    logs = put(sb.home / ".npm/_logs/x")
-    # A real pgrep -f matches the pattern against the command line of each process.
-    stub(sb.bin, "pgrep", f'[ "$1" = -f ] && echo "node {tool}" | /usr/bin/grep -Eq -- "$2"')
-    rc, out = sb.run("--yes", "--only", "node_extras")
-    expect(rc == 0, f"rc={rc}", out)
-    expect(tool.exists(), "the cache of a running tool was deleted", out)
-    expect(not logs.exists(), "the other paths were not cleaned", out)
+    tool = sb.home / "Library/Caches/pnpm/dlx/abc/node_modules/tool/bin.js"
+    logs = sb.home / ".npm/_logs/x"
+    # Some tools replace their own command line: then only the pnpm that started them is
+    # left to see. Command lines from real processes, see spec.md.
+    for command in (f"node {tool}", "pnpm dlx http-server -p 8080", "/opt/homebrew/bin/pnpm --silent dlx tool",
+                    "node /opt/homebrew/lib/node_modules/pnpm/bin/pnpm.cjs dlx tool", "pnpx tool", "pnpm create vite"):
+        put(tool), put(logs)
+        running(sb, command)
+        rc, out = sb.run("--yes", "--only", "node_extras")
+        expect(rc == 0, f"rc={rc}", out)
+        expect(tool.exists(), f"deleted while this runs: {command}", out)
+        expect(not logs.exists(), "the other paths were not cleaned", out)
+        expect("keeping ~/Library/Caches/pnpm" in out, "the user is not told", out)
     expect(log_has(sb.log, "SKIP", "category=node_extras", "reason=app_running"), "no SKIP line", sb.log)
+
+
+def pnpm_download_cache_goes_while_another_pnpm_command_runs(sb):
+    cache = put(sb.home / "Library/Caches/pnpm/v11/metadata/x")
+    running(sb, "pnpm run dev")
+    rc, out = sb.run("--yes", "--only", "node_extras")
+    expect(rc == 0 and not cache.exists(), "a dev server keeps the cache", out)
+
+
+def a_pnpm_tool_started_during_the_prompt_keeps_its_cache(sb):
+    tool = put(sb.home / "Library/Caches/pnpm/dlx/abc/bin.js")
+    logs = put(sb.home / ".npm/_logs/x")
+    running(sb, "pnpm dlx tool", after=1)
+    rc, out = sb.run("--only", "node_extras", input="y\n")
+    expect(rc == 0, f"rc={rc}", out)
+    expect(tool.exists(), "the cache was deleted", out)
+    expect(not logs.exists(), "the other paths were not cleaned", out)
+
+
+def scan_marks_the_pnpm_cache_of_a_running_tool(sb):
+    put(sb.home / "Library/Caches/pnpm/dlx/abc/bin.js", 2 * MB)
+    logs = put(sb.home / ".npm/_logs/x")
+    running(sb, "pnpm dlx tool")
+    rc, out = sb.run("--scan", "--only", "node_extras")
+    expect(rc == 0, f"rc={rc}", out)
+    expect(scan_total(sb.log) == du(logs.parent), "a cache that stays is in the total", out)
+    expect("is running, not in the total" in "".join(row(out, "pnpm download cache")), "no marked row", out)
 
 
 # ── Xcode's copies of apps installed on devices ──────────────────────────
@@ -162,7 +203,8 @@ def scan_counts_only_idle_simulators(sb):
     data = simulators(sb)
     rc, out = sb.run("--scan", "--only", "sim_data")
     want = du(data[IDLE].parent, data[IDLE_TOO].parent)
-    expect(rc == 0 and scan_total(sb.log) == want, f"total {scan_total(sb.log)}, expected {want}", out)
+    expect(rc == 0, f"rc={rc}", out)
+    expect(scan_total(sb.log) == want, f"total {scan_total(sb.log)}, expected {want}", out)
     expect(erased(sb) == [], "scan reset a simulator", out)
 
 
@@ -190,6 +232,9 @@ SCENARIOS = {f.__name__: f for f in (
     brew_also_removes_downloads_of_installed_packages,
     pnpm_download_cache_goes_with_the_node_extras,
     pnpm_download_cache_stays_while_a_tool_runs_from_it,
+    pnpm_download_cache_goes_while_another_pnpm_command_runs,
+    a_pnpm_tool_started_during_the_prompt_keeps_its_cache,
+    scan_marks_the_pnpm_cache_of_a_running_tool,
     coredevice_copies_go_and_everything_beside_them_stays,
     only_the_simulator_that_got_a_yes_is_reset,
     neither_yes_nor_a_dry_run_resets_a_simulator,
