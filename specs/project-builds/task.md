@@ -1,6 +1,6 @@
 # Task: project-builds
 
-Status: open
+Status: done
 Template: full
 Lane: feature
 Modules: none
@@ -66,7 +66,7 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 - [x] Refute pass walked this file row by row (`pipeline/task-file.md`)
 
 ### Close
-- [ ] `scripts/check-task.sh` on this file exits 0
+- [x] `scripts/check-task.sh` on this file exits 0
 
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
