@@ -28,6 +28,7 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 | R5 | Never follows symlinks, and leaves finished apps, release builds and mappings alone | Given symlinked folders and outputs next to intermediates, when the user answers y, then those stay | D1, D2 |
 | R6 | No 7-day age limit | Given a folder changed an hour ago, when --scan runs, then it is counted | D1 |
 | R7 | A dry run on the real projects before anything is deleted | Given this Mac, when --dry-run runs, then it lists the folders and deletes nothing | D5, D6 |
+| R8 | Only folders under `~/Documents/Projects` | Given a symlinked root or a folder behind a symlink, when --scan runs, then nothing outside the root is counted | D1, D2 |
 
 ## Existing behavior inventory
 
@@ -69,20 +70,23 @@ The user's words are the reply above; each row is a rule from the proposal it ac
 ## Evidence log
 | # | Command | Grade | Verdict | Log | State |
 |---|---|---|---|---|---|
-| E1 | `python3 -I specs/project-builds/smoke.py` | EXEC | VERIFIED | `evidence/d1-scenarios.log` | 35 passed, 0 failed |
-| E2 | `python3 -I specs/project-builds/mutants.py` | EXEC | VERIFIED | `evidence/d2-mutants.log` | 26 of 26 mutants killed |
+| E1 | `python3 -I specs/project-builds/smoke.py` | EXEC | VERIFIED | `evidence/d1-scenarios.log` | 36 passed, 0 failed |
+| E2 | `python3 -I specs/project-builds/mutants.py` | EXEC | VERIFIED | `evidence/d2-mutants.log` | 29 of 29 mutants killed |
 | E3 | `python3 -I specs/app-builds/smoke.py && python3 -I specs/accuracy-speed/smoke.py && python3 -I specs/audit-fixes/smoke.py && python3 -I specs/editor-caches/smoke.py` | EXEC | VERIFIED | `evidence/d3-existing.log` | all pass; one expected category count changed from 65 to 66 |
 | E4 | `zsh -n mac-cleaner.sh` | EXEC | VERIFIED | `evidence/d4-syntax.log` | exit 0 |
 | E5 | `./mac-cleaner.sh --scan --only project_builds` | EXEC | VERIFIED | `evidence/d5-scan.log` | exit 0, 2.31 GB, no ERROR |
 | E6 | `yes y \| ./mac-cleaner.sh --dry-run --only project_builds` | EXEC | NOT VERIFIED | `evidence/d6-dry-run.log` | exit 141 from `yes` (broken pipe, the runner uses pipefail); output is complete, no ERROR, every folder still there |
 | E7 | `./mac-cleaner.sh --dry-run --only project_builds < <(yes y)` | EXEC | VERIFIED | `evidence/d6-equivalent.log` | same check without the pipe: exit 0, no ERROR, nothing cleaned, every listed folder still there |
 
-- Red runs before the code: `evidence/red-inuse-prompts.log`, `evidence/red-review.log`. The first scan scenarios failed with "Unknown category". The git and symlink scenarios were written after their checks, so E2 is their proof.
+- Red runs before the code: `evidence/red-inuse-prompts.log`, `evidence/red-review.log`, `evidence/red-second-review.log`. The first of them ends in a traceback of the test helper, fixed since. The first scan scenarios failed with "Unknown category". The git and symlink scenarios were written after their checks, so E2 is their proof.
 - App builds, old and new script on the real projects: identical `--dry-run` output with 18 builds (run by hand, no receipt).
 - Security: secrets PASS; dependencies SKIP (no manifest changed); network SKIP (no network calls added); permissions PASS; environments and secrets PASS (none used); access and data isolation PASS (own projects only, conditions 1 to 8 of the spec).
 
 ## Criteria changes
-None made. O1 proposes one.
+- No D row changed. O1 proposes a new command for D6.
+- R8 added after the second review: the rule was in Goal and spec condition 1, but had no row.
+- Spec condition 8 (a Swift `.build` with more than a debug build stays) was added after the approval to keep R5. It keeps more than the approval asked for. The user is told.
+- Not named in the approval: Android intermediates of release builds are deleted with the folder. The user is told.
 
 ## Refute pass
 Refute pass: by independent · report: `evidence/refute.json` 
